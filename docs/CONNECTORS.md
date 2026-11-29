@@ -34,7 +34,7 @@ Edit `config/targets.yaml` or set `ATS_BOARDS_EXTRA` (comma separated), e.g. `gr
 | `google_jobs` | belcaidsaad/job-scraper-with-hiring-urgency-company-size-saad-belcaid | usage-priced; $0.10/run assumed |
 | `workday` | fantastic-jobs/workday-jobs-api | ~$0.0012/result; actor minimum 200 jobs |
 
-Prices were read from the actor pages on 2026-11-24 and **may be wrong or change**; the real `usageTotalUsd` returned by Apify is recorded in *Source Statistics*. An actor runs only if `APIFY_ENABLED=true`, a token is set (`APIFY_TOKENS`, or the legacy `APIFY_TOKEN`), `APIFY_APPROVED_MAX_USD_PER_RUN>0` and its own `APIFY_ENABLE_<NAME>=true`. The result limit is lowered so the estimate fits the remaining budget, and `maxItems` and `maxTotalChargeUsd` are sent with every run. Remember Apify also bills compute/proxy usage separately; set a monthly cap in the Apify console as well.
+Prices were read from the actor pages on 2026-11-24 and **may be wrong or change**; the real `usageTotalUsd` returned by Apify is recorded in *Run History*. An actor runs only if `APIFY_ENABLED=true`, a token is set (`APIFY_TOKENS`, or the legacy `APIFY_TOKEN`), `APIFY_APPROVED_MAX_USD_PER_RUN>0` and its own `APIFY_ENABLE_<NAME>=true`. The result limit is lowered so the estimate fits the remaining budget, and `maxItems` and `maxTotalChargeUsd` are sent with every run. Remember Apify also bills compute/proxy usage separately; set a monthly cap in the Apify console as well.
 
 
 ## Finding more Indian employer boards (verified, never guessed into the config)
@@ -53,3 +53,11 @@ postings, how many are in India, and a ready `targets.yaml` line **only for boar
 edits `config/targets.yaml`; you review the CSV and copy the lines you want, then run `python main.py validate-targets`.
 Expect most names to be "not found": many large Indian employers use Workday, Oracle or their own sites. For those, find the
 careers URL yourself and add `workday:<url>` (see `config/targets.yaml`). Status: tested with fakes only, never run live.
+
+## Reliability and rate limits (added)
+* **Spacing**: minimum gap per host (default `REQUEST_DELAY_SECONDS`; `myworkdayjobs.com` 2.5 s, `linkedin.com` 3 s) plus up to 40 % random jitter.
+* **429**: urllib3 retries GETs a bounded number of times honouring `Retry-After` (capped); a read-only POST (Workday search) is retried at most twice. If the answer is still 429 the **host is cooled down for the rest of the run** (`core/reliability.py`): later requests to it are not sent and are reported once.
+* **JobSpy**: one circuit breaker per site. A 429/blocked/captcha answer opens it immediately for the run; other failures open it after three in a row. No proxies are used unless you set `JOBSPY_PROXIES` yourself; nothing here evades a block.
+* **Cool-downs are per run** on purpose: every GitHub run starts from a fresh runner address, so carrying a cool-down across days would only lose data.
+* **Isolation / partial results**: each board, site and connector is isolated; jobs fetched before an error are kept; Run History has a `Connector` row and a `Source` row for each sub-source (`jobspy:linkedin`, `ats:workday`, `apify:naukri`) with jobs, requests, errors, duration, status (`OK`, `Partial`, `Blocked`, `Failed`, `Skipped`) and an error summary.
+* Apify and the AI providers deliberately do **not** use the shared cool-down: their own failover logic decides, and a paid POST is never retried.

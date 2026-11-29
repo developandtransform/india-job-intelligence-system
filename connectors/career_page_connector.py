@@ -137,7 +137,7 @@ class CareerPageConnector(Connector):
         if origin not in self._robots:
             rp = urllib.robotparser.RobotFileParser()
             try:
-                resp = self.http.get(f"{origin}/robots.txt")
+                resp = self.http.get(f"{origin}/robots.txt", cooldown=True)
                 if resp.status_code == 200:
                     rp.parse(resp.text.splitlines())
                     self._robots[origin] = rp
@@ -152,7 +152,7 @@ class CareerPageConnector(Connector):
         if not self.allowed(url):
             result.errors.append(f"robots.txt disallows {url}; skipped")
             return [], ""
-        resp = self.http.get(url, headers={"Accept": "text/html"})
+        resp = self.http.get(url, headers={"Accept": "text/html"}, cooldown=True)
         result.requests += 1
         resp.raise_for_status()
         company = urlparse(url).netloc.removeprefix("www.").removeprefix("careers.").split(".")[0].title()

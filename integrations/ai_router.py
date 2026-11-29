@@ -22,6 +22,8 @@ log = logging.getLogger("ai")
 DEFAULT_ORDER = ["groq", "gemini", "cloudflare", "openrouter"]
 MAX_CONSECUTIVE_FAILURES = 2
 DEFAULT_COOLDOWN = 60.0
+OUTAGE_REPROBE_SECONDS = 300.0              # a provider that failed twice in a row (e.g. Gemini HTTP 503) is re-tried once after this long
+MAX_REPROBE_SECONDS = 1800.0
 
 
 @dataclass
@@ -35,6 +37,8 @@ class ProviderState:
     consecutive_failures: int = 0
     disabled_reason: str = ""
     cooldown_until: float = 0.0
+    reprobe_at: float = 0.0                 # transient outage: when the provider may be tried once more (0 = never: permanent/quota)
+    outages: int = 0
 
 
 class AIRouter:
@@ -47,7 +51,15 @@ class AIRouter:
 
     # ---- availability
     def _usable(self, st: ProviderState) -> bool:
-        if st.disabled_reason or (st.max_calls and st.calls >= st.max_calls):
+        if st.max_calls and st.calls >= st.max_calls:
+            return False
+        if st.disabled_reason:
+            # only a TRANSIENT outage is ever re-probed; a bad key / exhausted quota stays off for the whole run
+            if st.reprobe_at and self._clock() >= st.reprobe_at:
+                st.disabled_reason, st.reprobe_at = "", 0.0
+                st.consecutive_failures = MAX_CONSECUTIVE_FAILURES - 1      # half-open: one more failure switches it off again
+                log.info("[ai] re-trying %s once after its outage cool-down", st.provider.name)
+                return True
             return False
         return self._clock() >= st.cooldown_until
 
@@ -99,7 +111,9 @@ class AIRouter:
             log.warning("[ai] %s is rate limited; skipping it for %.0fs", name, wait)
         elif st.consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
             st.disabled_reason = f"{st.consecutive_failures} failures in a row (last: {err})"
-            log.error("[ai] %s switched off for the rest of this run: %s", name, st.disabled_reason)
+            st.outages += 1
+            st.reprobe_at = self._clock() + min(MAX_REPROBE_SECONDS, OUTAGE_REPROBE_SECONDS * (2 ** (st.outages - 1)))
+            log.error("[ai] %s paused after repeated failures (will be re-tried once later in the run): %s", name, st.disabled_reason)
 
     # ---- reporting (measured values only)
     def usage(self) -> dict[str, dict[str, Any]]:

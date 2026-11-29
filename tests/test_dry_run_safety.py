@@ -6,7 +6,7 @@ from pathlib import Path
 import pytest
 
 from connectors.base import Connector, ConnectorResult
-from core.models import MASTER_COLUMNS, Job
+from core.models import Job
 from integrations import google_sheets as G
 from integrations import sheet_schema as S
 from integrations.store import MemoryStore
@@ -50,10 +50,9 @@ class RecSheet:
 
 
 def full_tabs(master_rows=()):
-    tabs = {S.TAB_ALL: [list(MASTER_COLUMNS)] + [list(r) for r in master_rows], S.TAB_STATS: [S.STATS_HEADERS], S.TAB_LOGS: [S.LOG_HEADERS],
-            S.TAB_REGISTRY: [S.REGISTRY_HEADERS], S.TAB_AI_CACHE: [S.CACHE_HEADERS]}
-    tabs.update({t: [S.VIEW_COLUMNS] for t in S.VIEW_RULES})
-    return tabs
+    """A complete four-tab workbook (+ the hidden AI Cache)."""
+    return {S.TAB_DASHBOARD: [[]], S.TAB_JOBS: [list(S.JOBS_HEADERS)] + [list(r) for r in master_rows],
+            S.TAB_REGISTRY: [S.NEW_REGISTRY_HEADERS], S.TAB_RUNS: [S.RUN_HEADERS], S.TAB_AI_CACHE: [S.CACHE_HEADERS]}
 
 
 def sheets_store(sheet, read_only=True):
@@ -67,7 +66,7 @@ def sheets_store(sheet, read_only=True):
 
 def row_for(job):
     rec = job.to_record()
-    return [rec[c] for c in MASTER_COLUMNS]
+    return [rec[c] for c in S.JOBS_COLUMNS]
 
 
 class PaidConnector(Connector):
@@ -99,18 +98,18 @@ def dry_cfg(**kw):
 def test_dry_run_with_missing_tabs_reports_and_modifies_nothing():
     tabs = full_tabs()
     del tabs[S.TAB_REGISTRY]
-    del tabs["Strong Matches"]
+    del tabs[S.TAB_RUNS]
     sheet = RecSheet(tabs)
     out = run_pipeline(dry_cfg(), sheets_store(sheet), [StubConnector([mk("1", desc=GOOD)])], today=TODAY, send_mail=True)
     assert sheet.log == []                                                       # no tab created, nothing written
-    assert out.blocked and any("Missing tab" in b and S.TAB_REGISTRY in b for b in out.blocked)
+    assert out.blocked and any("Missing tab" in b and S.TAB_REGISTRY in b and S.TAB_RUNS in b for b in out.blocked)
     assert out.jobs == [] and out.results == []                                  # stopped before fetching anything
 
 
 def test_dry_run_with_missing_headers_reports_and_modifies_nothing():
     tabs = full_tabs()
-    tabs[S.TAB_STATS] = []                                                        # empty tab: no header row
-    tabs[S.TAB_ALL] = [[c for c in MASTER_COLUMNS if c != "Notes"]]              # old schema: a column is missing
+    tabs[S.TAB_RUNS] = []                                                         # empty tab: no header row
+    tabs[S.TAB_JOBS] = [[h for h in S.JOBS_HEADERS if h != "Personal Notes"]]    # old schema: a column is missing
     sheet = RecSheet(tabs)
     out = run_pipeline(dry_cfg(), sheets_store(sheet), [StubConnector([mk("1", desc=GOOD)])], today=TODAY, send_mail=True)
     assert sheet.log == []
@@ -261,9 +260,7 @@ def _problems(tabs, **kw):
     return out
 
 
-@pytest.mark.parametrize("tab,headers", [(S.TAB_STATS, S.STATS_HEADERS), (S.TAB_LOGS, S.LOG_HEADERS),
-                                         (S.TAB_REGISTRY, S.REGISTRY_HEADERS), (S.TAB_STRONG, S.VIEW_COLUMNS),
-                                         (S.TAB_NEW, S.VIEW_COLUMNS), (S.TAB_ALL, MASTER_COLUMNS)])
+@pytest.mark.parametrize("tab,headers", [(S.TAB_RUNS, S.RUN_HEADERS), (S.TAB_REGISTRY, S.NEW_REGISTRY_HEADERS), (S.TAB_JOBS, S.JOBS_HEADERS)])
 def test_missing_column_is_reported_with_tab_and_column_name(tab, headers):
     tabs = full_tabs()
     tabs[tab] = [headers[:-1]]
@@ -280,20 +277,20 @@ def test_every_required_tab_header_is_checked_and_extra_user_columns_are_allowed
 
 def test_empty_and_blank_header_rows_are_reported_for_every_required_tab():
     tabs = full_tabs()
-    for t in (S.TAB_STATS, S.TAB_LOGS, S.TAB_STRONG):
+    for t in (S.TAB_RUNS, S.TAB_JOBS):
         tabs[t] = [["", "  "]]
     tabs[S.TAB_REGISTRY] = []
     probs = _problems(tabs)
-    for t in (S.TAB_STATS, S.TAB_LOGS, S.TAB_STRONG, S.TAB_REGISTRY):
+    for t in (S.TAB_RUNS, S.TAB_JOBS, S.TAB_REGISTRY):
         assert any(f"'{t}' has no header row" in p for p in probs)
 
 
-def test_every_missing_view_tab_is_listed():
+def test_every_missing_live_tab_is_listed():
     tabs = full_tabs()
-    for t in list(S.VIEW_RULES):
+    for t in (S.TAB_JOBS, S.TAB_REGISTRY, S.TAB_RUNS):
         del tabs[t]
     probs = _problems(tabs)
-    assert len(probs) == 1 and all(t in probs[0] for t in S.VIEW_RULES)
+    assert len(probs) == 1 and all(t in probs[0] for t in (S.TAB_JOBS, S.TAB_REGISTRY, S.TAB_RUNS))
 
 
 def test_ai_cache_tab_is_optional_but_checked_when_it_exists_and_ai_is_used():

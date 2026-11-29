@@ -1,4 +1,8 @@
-"""Google Sheets as the one and only persistent database.
+"""Google Sheets as the one and only persistent database - FOUR visible tabs (+ one hidden technical tab).
+
+Dashboard (live formulas) | Jobs (the single master job database; categories are columns + filter views) |
+Company Registry | Run History (one compact record per run / connector / source) | [hidden] AI Cache.
+The legacy 16-tab workbook is converted by ``integrations/migration.py`` (never automatically).
 
 * Auth: service account, key supplied as Base64 in the root .env (never a file in the project).
 * Reads are batched (one ``get_all_values`` per tab), writes are batched (``batch_update`` with many ranges).
@@ -21,20 +25,32 @@ from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponen
 
 from config.settings import Settings
 from core.models import MANUAL_COLUMNS, MASTER_COLUMNS, Job
-from core.textutil import norm_company
+from core.textutil import company_keys, norm_company
+from integrations import dashboard as D
+from integrations import filter_views as FV
 from integrations import sheet_schema as S
+from processing.company_verification import REGISTRY_ALIASES
 
 log = logging.getLogger("sheets")
 SCOPES = ["https://www.googleapis.com/auth/spreadsheets"]
-HIDDEN_COLUMNS = ["Source Keys", "Source Scopes", "Content Hash", "Last Reported Hash", "Last Reported Date", "Raw Data",
-                  "Missed Runs", "Duplicate Group ID", "CTC LPA Min", "CTC LPA Max", "Stipend INR Min", "Stipend INR Max"]
-WIDTHS = {"Job Title": 280, "Company": 180, "Notes": 240, "Match Explanation": 360, "Direct Apply URL": 260, "Job URL": 220,
-          "Location": 160, "Verification Flags": 300, "Exclusion Reason": 260, "Job Description": 400, "Category": 190,
-          "Application Status": 130, "All Source URLs": 260, "Company Evidence": 220}
+# widths are keyed by the DISPLAY header of the Jobs tab
+WIDTHS = {"Job ID": 95, "Job Title": 280, "Company": 170, "Function": 140, "Location": 150, "Employment Type": 110,
+          "Experience Requirement": 130, "CTC (LPA)": 90, "Monthly Stipend": 100, "Eligibility Category": 200, "Match Score": 80,
+          "Verification Flags": 300, "Company Classification": 150, "Source": 110, "Posted Date": 95, "First Seen": 95, "Last Seen": 95,
+          "Direct Application URL": 240, "Application Status": 120, "Applied Date": 100, "Follow-up Date": 105, "Personal Notes": 260,
+          "Verification Tags": 160, "Job Status": 100, "Match Explanation": 360, "Exclusion Reason": 260, "Job URL": 220}
+CATEGORY_COLOURS = {"Strong Matches": (0.78, 0.92, 0.80), "Possible Matches": (0.88, 0.95, 0.80), "Paid Internships": (0.80, 0.90, 0.95),
+                    "Experience Verification Required": (1.0, 0.95, 0.76), "Company Verification Required": (1.0, 0.95, 0.76),
+                    "Salary Verification Required": (1.0, 0.95, 0.76), "Salary Undisclosed": (1.0, 0.95, 0.76),
+                    "Location Verification Required": (1.0, 0.95, 0.76), "Excluded": (0.90, 0.90, 0.90)}
 
 
 class SheetChangedError(RuntimeError):
     """Someone re-ordered/inserted rows while the program was running."""
+
+
+class MigrationRequired(RuntimeError):
+    """The workbook still has the legacy 16-tab layout: it must be migrated (explicitly) before a production run."""
 
 
 def _retryable(exc: BaseException) -> bool:
@@ -66,24 +82,46 @@ def explain_error(exc: Exception, service_email: str = "") -> str:
     return f"{type(exc).__name__}: {msg[:300]}"
 
 
+MIGRATION_HINT = ("This workbook still has the old 16-tab layout (an 'All Jobs' tab and no 'Jobs' tab). Nothing was changed. "
+                  "Run the migration once, from your own computer: python main.py migrate-sheet   (preview)  and then  "
+                  "python main.py migrate-sheet --apply --confirm MIGRATE   (see docs/MIGRATION.md).")
+
+
+def reg_index(header: list[str]) -> dict[str, int]:
+    """canonical registry column name -> column index in this sheet (old header names are understood)."""
+    idx: dict[str, int] = {}
+    for i, h in enumerate(header):
+        h = str(h).strip()
+        idx[REGISTRY_ALIASES.get(h, h)] = i
+    return idx
+
+
 class GoogleSheetsStore:
-    def __init__(self, settings: Settings, read_only: bool = False) -> None:
+    def __init__(self, settings: Settings, read_only: bool = False, client: Any = None) -> None:
         self.s = settings
         self.read_only = read_only        # dry run: every write method refuses (belt and braces; the pipeline also avoids them)
-        info = settings.service_account_info()
-        self.service_email = info.get("client_email", "")
-        creds = Credentials.from_service_account_info(info, scopes=SCOPES)
-        self.client = gspread.authorize(creds)
+        if client is None:
+            info = settings.service_account_info()
+            self.service_email = info.get("client_email", "")
+            creds = Credentials.from_service_account_info(info, scopes=SCOPES)
+            client = gspread.authorize(creds)
+        else:
+            self.service_email = "test@example.invalid"
+        self.client = client
         self.sh: gspread.Spreadsheet | None = None
         self.ws: dict[str, gspread.Worksheet] = {}
-        self._hdr: dict[str, int] = {}
+        self._hdr: dict[str, int] = {}            # CANONICAL master column name -> index in the Jobs tab
         self._rows: list[list[str]] = []
         self._ids: list[str] = []
         self._pos: dict[str, int] = {}
+        self._run_no: int | None = None
 
     def _guard(self, what: str) -> None:
         if getattr(self, "read_only", False):
             raise RuntimeError(f"read-only (dry run): refused to {what}")
+
+    def _retry_call(self, fn, *a, **k):
+        return _retry(fn)(*a, **k)
 
     # ------------------------------------------------------------- basics
     def url(self) -> str:
@@ -105,122 +143,214 @@ class GoogleSheetsStore:
         assert self.sh
         self.ws = {w.title: w for w in self.sh.worksheets()}
 
-    # ----------------------------------------------------------- structure
-    def validate_structure(self, check_ai_cache: bool = False) -> list[str]:
-        """READ-ONLY check used by dry runs: lists missing tabs / empty header rows / missing columns instead of repairing
-        them. Writes nothing. Extra user-created columns are fine. Required: All Jobs, Company Registry, Source Statistics,
-        System Logs and every generated view. The AI Cache tab is optional: it is only checked (never required) when it exists
-        and AI is going to use it (check_ai_cache=True)."""
+    def is_legacy(self) -> bool:
         if self.sh is None:
             self.connect()
+        return S.TAB_JOBS not in self.ws and S.TAB_ALL in self.ws
+
+    # ----------------------------------------------------------- structure
+    def _expected(self) -> dict[str, list[str]]:
+        return {S.TAB_JOBS: S.JOBS_HEADERS, S.TAB_RUNS: S.RUN_HEADERS, S.TAB_REGISTRY: S.NEW_REGISTRY_HEADERS}
+
+    def validate_structure(self, check_ai_cache: bool = False) -> list[str]:
+        """READ-ONLY check used by dry runs: lists missing tabs / headers instead of repairing them. Writes nothing."""
+        if self.sh is None:
+            self.connect()
+        if self.is_legacy():
+            return [MIGRATION_HINT]
         problems: list[str] = []
-        headers_for = {S.TAB_ALL: MASTER_COLUMNS, S.TAB_STATS: S.STATS_HEADERS, S.TAB_LOGS: S.LOG_HEADERS,
-                       S.TAB_REGISTRY: S.REGISTRY_HEADERS, **{t: S.VIEW_COLUMNS for t in S.VIEW_RULES}}
-        missing = [t for t in headers_for if t not in self.ws]
+        missing = [t for t in (S.TAB_JOBS, S.TAB_REGISTRY, S.TAB_RUNS) if t not in self.ws]
         if missing:
             problems.append("Missing tab(s): " + ", ".join(missing))
-        to_check = {t: h for t, h in headers_for.items() if t not in missing}
-        if check_ai_cache and S.TAB_AI_CACHE in self.ws:
-            to_check[S.TAB_AI_CACHE] = S.CACHE_HEADERS
-        for tab, headers in to_check.items():
+        for tab, headers in self._expected().items():
+            if tab in missing:
+                continue
             first = [str(c).strip() for c in (self._retry_call(self.ws[tab].row_values, 1) or [])]
             if not any(first):
                 problems.append(f"Tab '{tab}' has no header row")
                 continue
-            absent = [h for h in headers if h not in first]
+            have = {REGISTRY_ALIASES.get(h, h) for h in first} if tab == S.TAB_REGISTRY else set(first)
+            absent = [h for h in headers if h not in have]
             if absent:
                 problems.append(f"Tab '{tab}' is missing column(s): {', '.join(absent)}")
+        if check_ai_cache and S.TAB_AI_CACHE in self.ws:
+            first = [str(c).strip() for c in (self._retry_call(self.ws[S.TAB_AI_CACHE].row_values, 1) or [])]
+            absent = [h for h in S.CACHE_HEADERS if h not in first]
+            if absent:
+                problems.append(f"Tab '{S.TAB_AI_CACHE}' is missing column(s): {', '.join(absent)}")
         return problems
 
     def prepare(self) -> None:
-        """Create any missing tab, header row, filter, dropdown. Never touches existing data."""
+        """Create any missing live tab / header / dropdown / filter view. Never touches existing data. Refuses to run on a legacy workbook."""
         self._guard("create/repair tabs, headers or formatting")
         if self.sh is None:
             self.connect()
         assert self.sh
-        # re-use the default empty "Sheet1" as the All Jobs tab
-        if S.TAB_ALL not in self.ws and "Sheet1" in self.ws:
-            try:
-                self._retry_call(self.ws["Sheet1"].update_title, S.TAB_ALL)
-                self._refresh_worksheets()
-            except Exception as exc:  # noqa: BLE001
-                log.warning("Could not rename Sheet1: %s", exc)
-        missing = [t for t in S.TAB_ORDER if t not in self.ws]
-        if missing:
-            reqs = [{"addSheet": {"properties": {"title": t, "index": S.TAB_ORDER.index(t),
-                                                 "gridProperties": {"rowCount": 1000 if t == S.TAB_ALL else 200,
-                                                                    "columnCount": max(len(MASTER_COLUMNS), 26)}}}} for t in missing]
+        if self.is_legacy():
+            raise MigrationRequired(MIGRATION_HINT)
+        fresh_default = len(self.ws) == 1 and "Sheet1" in self.ws and not any(self.ws["Sheet1"].row_values(1))
+        if fresh_default:
+            self._retry_call(self.ws["Sheet1"].update_title, S.TAB_DASHBOARD)
+            self._refresh_worksheets()
+        created = [t for t in S.LIVE_TABS if t not in self.ws]
+        if created:
+            reqs = [{"addSheet": {"properties": {"title": t, "index": S.LIVE_TABS.index(t),
+                                                 "gridProperties": {"rowCount": 1000 if t == S.TAB_JOBS else 300,
+                                                                    "columnCount": max(len(S.JOBS_HEADERS) if t == S.TAB_JOBS else 26, 12)}}}}
+                    for t in created]
             self._retry_call(self.sh.batch_update, {"requests": reqs})
             self._refresh_worksheets()
-            log.info("Created tabs: %s", ", ".join(missing))
-        headers_for = {S.TAB_ALL: MASTER_COLUMNS, S.TAB_STATS: S.STATS_HEADERS, S.TAB_LOGS: S.LOG_HEADERS,
-                       S.TAB_REGISTRY: S.REGISTRY_HEADERS, S.TAB_AI_CACHE: S.CACHE_HEADERS, **{t: S.VIEW_COLUMNS for t in S.VIEW_RULES}}
+            log.info("Created tabs: %s", ", ".join(created))
+        headers_for = {**self._expected(), S.TAB_AI_CACHE: S.CACHE_HEADERS}
         for tab, headers in headers_for.items():
             w = self.ws[tab]
             first = self._retry_call(w.row_values, 1)
             if not first:
                 self._retry_call(w.update, range_name="A1", values=[headers], value_input_option="RAW")
-                self._format_new_tab(tab, w, headers)
-            elif tab in (S.TAB_ALL, S.TAB_REGISTRY):
-                absent = [h for h in headers if h not in first]
+                if tab != S.TAB_AI_CACHE:
+                    self._format_tab(tab, w, headers)
+            elif tab in (S.TAB_JOBS, S.TAB_REGISTRY, S.TAB_RUNS):
+                have = {REGISTRY_ALIASES.get(h, h) for h in first} if tab == S.TAB_REGISTRY else set(first)
+                absent = [h for h in headers if h not in have]
                 if absent:                                  # schema upgrade: append new columns, never reorder
                     need = len(first) + len(absent)
                     if w.col_count < need:
                         self._retry_call(w.add_cols, need - w.col_count)
                     self._retry_call(w.update, range_name=rowcol_to_a1(1, len(first) + 1), values=[absent], value_input_option="RAW")
                     log.info("%s: added columns %s", tab, absent)
+        if S.TAB_DASHBOARD in created or fresh_default:
+            self.apply_dashboard()
+        if S.TAB_JOBS in created:
+            self.apply_filter_views()
+        self.hide_ai_cache()
 
-    def _retry_call(self, fn, *a, **k):
-        return _retry(fn)(*a, **k)
-
-    def _format_new_tab(self, tab: str, w: gspread.Worksheet, headers: list[str]) -> None:
-        """Best-effort cosmetics: failure here must never break the run."""
+    # ---------------------------------------------------------------- layout
+    def _batch(self, requests: list[dict[str, Any]], what: str) -> bool:
+        """Cosmetic batches: failure here must never break a run."""
+        if not requests:
+            return True
         try:
-            sid = w.id
-            n = len(headers)
-            reqs: list[dict[str, Any]] = [
-                {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {
-                    "frozenRowCount": 1, "frozenColumnCount": 4 if tab == S.TAB_ALL else (3 if tab in S.VIEW_RULES else 1)}},
-                    "fields": "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"}},
-                {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1},
-                                "cell": {"userEnteredFormat": {"textFormat": {"bold": True, "foregroundColor": {"red": 1, "green": 1, "blue": 1}},
-                                                               "backgroundColor": {"red": 0.12, "green": 0.25, "blue": 0.45}}},
-                                "fields": "userEnteredFormat(textFormat,backgroundColor)"}},
-                {"setBasicFilter": {"filter": {"range": {"sheetId": sid, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": n}}}},
-            ]
-            for i, h in enumerate(headers):
-                if h in WIDTHS:
-                    reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
-                                                               "properties": {"pixelSize": WIDTHS[h]}, "fields": "pixelSize"}})
-                if tab == S.TAB_ALL and h in HIDDEN_COLUMNS:
-                    reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
-                                                               "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
-            if tab == S.TAB_ALL:
-                col = headers.index("Application Status")
-                reqs.append({"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": col, "endColumnIndex": col + 1},
-                                                   "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in S.APPLICATION_STATUS_CHOICES]},
-                                                            "showCustomUi": True, "strict": False}}})
-            if tab == S.TAB_REGISTRY:
-                col = headers.index("Classification")
-                reqs.append({"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": col, "endColumnIndex": col + 1},
-                                                   "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in S.CLASSIFICATION_CHOICES]},
-                                                            "showCustomUi": True, "strict": False}}})
-            if tab in S.VIEW_RULES:
-                reqs.append({"updateCells": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": 0, "endColumnIndex": 1},
-                                             "rows": [{"values": [{"note": "GENERATED VIEW - rewritten every run. Change Application Status and Notes in the 'All Jobs' tab only."}]}],
-                                             "fields": "note"}})
-            self._retry_call(self.sh.batch_update, {"requests": reqs})
+            self._retry_call(self.sh.batch_update, {"requests": requests})
+            return True
         except Exception as exc:  # noqa: BLE001
-            log.warning("Formatting of tab '%s' skipped (%s)", tab, type(exc).__name__)
+            log.warning("%s skipped (%s)", what, type(exc).__name__)
+            return False
+
+    def hide_ai_cache(self) -> None:
+        w = self.ws.get(S.TAB_AI_CACHE)
+        if w is not None:
+            self._batch([{"updateSheetProperties": {"properties": {"sheetId": w.id, "hidden": True}, "fields": "hidden"}}], "Hiding the AI Cache tab")
+
+    def _format_tab(self, tab: str, w: gspread.Worksheet, headers: list[str]) -> None:
+        sid, n = w.id, len(headers)
+        reqs: list[dict[str, Any]] = [
+            {"updateSheetProperties": {"properties": {"sheetId": sid, "gridProperties": {
+                "frozenRowCount": 1, "frozenColumnCount": 3 if tab == S.TAB_JOBS else (1 if tab in (S.TAB_REGISTRY, S.TAB_RUNS) else 0)}},
+                "fields": "gridProperties.frozenRowCount,gridProperties.frozenColumnCount"}},
+            {"repeatCell": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1},
+                            "cell": {"userEnteredFormat": {"textFormat": {"bold": True, "foregroundColor": {"red": 1, "green": 1, "blue": 1}},
+                                                           "backgroundColor": {"red": 0.12, "green": 0.25, "blue": 0.45}, "wrapStrategy": "WRAP"}},
+                            "fields": "userEnteredFormat(textFormat,backgroundColor,wrapStrategy)"}},
+            {"setBasicFilter": {"filter": {"range": {"sheetId": sid, "startRowIndex": 0, "startColumnIndex": 0, "endColumnIndex": n}}}},
+        ]
+        for i, h in enumerate(headers):
+            if tab == S.TAB_JOBS and h in WIDTHS:
+                reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
+                                                           "properties": {"pixelSize": WIDTHS[h]}, "fields": "pixelSize"}})
+        if tab == S.TAB_JOBS:
+            hidden = [i for i, h in enumerate(headers) if S.canonical(h) in S.JOBS_HIDDEN]
+            for i in hidden:
+                reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": i, "endIndex": i + 1},
+                                                           "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+            col = headers.index("Application Status")
+            reqs.append({"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": col, "endColumnIndex": col + 1},
+                                               "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in S.APPLICATION_STATUS_CHOICES]},
+                                                        "showCustomUi": True, "strict": False}}})
+            catc = headers.index("Eligibility Category")
+            for name, rgb in CATEGORY_COLOURS.items():
+                reqs.append({"addConditionalFormatRule": {"index": 0, "rule": {
+                    "ranges": [{"sheetId": sid, "startRowIndex": 1, "startColumnIndex": catc, "endColumnIndex": catc + 1}],
+                    "booleanRule": {"condition": {"type": "TEXT_EQ", "values": [{"userEnteredValue": name}]},
+                                    "format": {"backgroundColor": {"red": rgb[0], "green": rgb[1], "blue": rgb[2]}}}}}})
+            notes = {"Application Status": "YOU EDIT THIS. The automation never overwrites it.",
+                     "Applied Date": "YOU EDIT THIS. The automation never overwrites it.",
+                     "Follow-up Date": "YOU EDIT THIS. The automation never overwrites it.",
+                     "Personal Notes": "YOU EDIT THIS. The automation never overwrites it."}
+            for h, text in notes.items():
+                c = headers.index(h)
+                reqs.append({"updateCells": {"range": {"sheetId": sid, "startRowIndex": 0, "endRowIndex": 1, "startColumnIndex": c, "endColumnIndex": c + 1},
+                                             "rows": [{"values": [{"note": text}]}], "fields": "note"}})
+        if tab == S.TAB_REGISTRY:
+            for name, choices in (("Classification", S.CLASSIFICATION_CHOICES), ("Suggested Classification", S.CLASSIFICATION_CHOICES),
+                                  ("Verification Status", S.REGISTRY_STATUS_CHOICES)):
+                if name in headers:
+                    col = headers.index(name)
+                    reqs.append({"setDataValidation": {"range": {"sheetId": sid, "startRowIndex": 1, "startColumnIndex": col, "endColumnIndex": col + 1},
+                                                       "rule": {"condition": {"type": "ONE_OF_LIST", "values": [{"userEnteredValue": v} for v in choices]},
+                                                                "showCustomUi": True, "strict": False}}})
+        if tab == S.TAB_RUNS:
+            k = headers.index("Key")
+            reqs.append({"updateDimensionProperties": {"range": {"sheetId": sid, "dimension": "COLUMNS", "startIndex": k, "endIndex": k + 1},
+                                                       "properties": {"hiddenByUser": True}, "fields": "hiddenByUser"}})
+        self._batch(reqs, f"Formatting of tab '{tab}'")
+
+    def apply_dashboard(self) -> None:
+        """(Re)write the Dashboard formulas, formatting and charts. Idempotent: it only ever touches the Dashboard tab."""
+        self._guard("write the Dashboard")
+        w = self.ws[S.TAB_DASHBOARD]
+        rows, lay = D.build_grid()
+        self._retry_call(w.clear)
+        self._retry_call(w.update, range_name="A1", values=rows, value_input_option="USER_ENTERED")
+        self._batch(D.format_requests(w.id, lay, len(rows)), "Dashboard formatting")
+        try:                                           # remove the charts that are already there, then add ours (no duplicates)
+            meta = self._retry_call(self.sh.fetch_sheet_metadata, {"fields": "sheets(properties(sheetId),charts(chartId))"})
+            old = [c["chartId"] for sh in meta.get("sheets", []) if sh["properties"]["sheetId"] == w.id for c in sh.get("charts", [])]
+            self._batch([{"deleteEmbeddedObject": {"objectId": cid}} for cid in old], "Removing old Dashboard charts")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not list old charts (%s)", type(exc).__name__)
+        self._batch(D.chart_requests(w.id, lay), "Dashboard charts")
+
+    def apply_filter_views(self) -> None:
+        """(Re)create the named filter views of the Jobs tab (existing ones with the same names are replaced, never duplicated)."""
+        self._guard("create filter views")
+        w = self.ws[S.TAB_JOBS]
+        try:
+            meta = self._retry_call(self.sh.fetch_sheet_metadata, {"fields": "sheets(properties(sheetId),filterViews(filterViewId,title))"})
+            names = set(FV.view_formulas())
+            old = [fv["filterViewId"] for sh in meta.get("sheets", []) if sh["properties"]["sheetId"] == w.id
+                   for fv in sh.get("filterViews", []) if fv.get("title") in names]
+            self._batch([{"deleteFilterView": {"filterId": i}} for i in old], "Removing old filter views")
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not list old filter views (%s)", type(exc).__name__)
+        n = max(len(S.JOBS_HEADERS), (self._retry_call(w.row_values, 1) and len(self._retry_call(w.row_values, 1))) or 0)
+        self._batch(FV.add_requests(w.id, n), "Filter views")
+
+    def apply_layout(self) -> None:
+        """Everything cosmetic and structural, refreshed: tab order, formats, Dashboard, filter views, hidden AI Cache."""
+        self._guard("apply the sheet layout")
+        if self.sh is None:
+            self.connect()
+        for tab in (S.TAB_JOBS, S.TAB_REGISTRY, S.TAB_RUNS):
+            if tab in self.ws:
+                first = self._retry_call(self.ws[tab].row_values, 1)
+                self._format_tab(tab, self.ws[tab], [str(h) for h in first])
+        order = [{"updateSheetProperties": {"properties": {"sheetId": self.ws[t].id, "index": i}, "fields": "index"}}
+                 for i, t in enumerate(S.VISIBLE_TABS) if t in self.ws]
+        self._batch(order, "Tab ordering")
+        if S.TAB_DASHBOARD in self.ws:
+            self.apply_dashboard()
+        if S.TAB_JOBS in self.ws:
+            self.apply_filter_views()
+        self.hide_ai_cache()
 
     # ---------------------------------------------------------------- master
     def load_master(self) -> list[dict[str, str]]:
-        w = self.ws[S.TAB_ALL]
+        w = self.ws[S.TAB_JOBS]
         values = self._retry_call(w.get_all_values)
         if not values:
             self._hdr, self._rows, self._ids, self._pos = {}, [], [], {}
             return []
-        header = values[0]
+        header = [S.canonical(h) for h in values[0]]
         self._hdr = {h: i for i, h in enumerate(header) if h}
         width = len(header)
         self._rows = [(r + [""] * (width - len(r)))[:width] for r in values[1:]]
@@ -233,7 +363,7 @@ class GoogleSheetsStore:
         return [{h: r[i] for h, i in self._hdr.items()} for r in self._rows if r[id_idx]]
 
     def _verify_unchanged(self) -> None:
-        w = self.ws[S.TAB_ALL]
+        w = self.ws[S.TAB_JOBS]
         id_col = self._hdr["Internal Job ID"] + 1
         current = self._retry_call(w.col_values, id_col)[1:]
         mine = list(self._ids)
@@ -242,7 +372,7 @@ class GoogleSheetsStore:
         while current and not current[-1]:
             current.pop()
         if current != mine:
-            raise SheetChangedError("Rows in 'All Jobs' were re-ordered, inserted or deleted while the run was in progress; "
+            raise SheetChangedError("Rows in 'Jobs' were re-ordered, inserted or deleted while the run was in progress; "
                                     "nothing was written. Run again.")
 
     def _flush(self, w: gspread.Worksheet, data: list[dict[str, Any]]) -> None:
@@ -261,7 +391,7 @@ class GoogleSheetsStore:
 
     def save_master(self, jobs: list[Job]) -> dict:
         self._guard("write job records")
-        w = self.ws[S.TAB_ALL]
+        w = self.ws[S.TAB_JOBS]
         if not self._hdr:
             self.load_master()
         if self._rows:
@@ -281,7 +411,7 @@ class GoogleSheetsStore:
             run: list[tuple[int, str]] = []
             row_changed = False
             for h, idx in order:
-                if h in MANUAL_COLUMNS or h not in rec:
+                if h in MANUAL_COLUMNS or h not in rec:            # YOUR columns are never written for an existing row
                     if run:
                         self._emit(data, w, pos + 2, run)
                         run = []
@@ -323,7 +453,7 @@ class GoogleSheetsStore:
 
     def mark_reported(self, marks: dict[str, tuple[str, str]]) -> None:
         self._guard("mark jobs as reported")
-        w = self.ws[S.TAB_ALL]
+        w = self.ws[S.TAB_JOBS]
         hi, di = self._hdr.get("Last Reported Hash"), self._hdr.get("Last Reported Date")
         if hi is None or di is None:
             return
@@ -340,20 +470,12 @@ class GoogleSheetsStore:
                 data.append({"range": rowcol_to_a1(pos + 2, di + 1), "values": [[d]]})
         self._flush(w, data)
 
-    # ----------------------------------------------------------------- views
-    def write_views(self, views: dict[str, list[list[str]]]) -> None:
+    def write_views(self, views: dict) -> None:
+        """Legacy hook kept for the pipeline/MemoryStore: the four-tab workbook has FILTER VIEWS, not generated view tabs."""
         self._guard("rewrite the view tabs")
-        for tab, rows in views.items():
-            w = self.ws[tab]
-            self._retry_call(w.clear)
-            need = len(rows) + 10
-            if need > w.row_count:
-                self._retry_call(w.add_rows, need - w.row_count)
-            for off in range(0, len(rows), 500):
-                self._retry_call(w.update, range_name=rowcol_to_a1(off + 1, 1), values=rows[off: off + 500], value_input_option="RAW")
-            time.sleep(1.0)
+        return None
 
-    # ------------------------------------------------------- registry / logs
+    # ------------------------------------------------------- registry
     def load_registry_rows(self) -> list[dict[str, str]]:
         values = self._retry_call(self.ws[S.TAB_REGISTRY].get_all_values)
         if len(values) < 2:
@@ -361,27 +483,96 @@ class GoogleSheetsStore:
         header = values[0]
         return [{h: (r[i] if i < len(r) else "") for i, h in enumerate(header)} for r in values[1:] if any(r)]
 
-    def add_registry_names(self, names: list[str], today: str) -> int:
+    def add_registry_names(self, names: list[str], today: str, info: dict[str, dict[str, str]] | None = None) -> int:
+        """Append companies that are not listed yet (matched on every normalised key, so no duplicates). A suggestion (never
+        counted as verified) and any figure the job source reported are kept next to the row as notes."""
         self._guard("add Company Registry rows")
-        have = {norm_company(r.get("Company", "")) for r in self.load_registry_rows()}
+        w = self.ws[S.TAB_REGISTRY]
+        values = self._retry_call(w.get_all_values)
+        header = values[0] if values else S.NEW_REGISTRY_HEADERS
+        idx = reg_index(header)
+        have: set[str] = set()
+        for r in values[1:]:
+            nm = r[idx["Company Name"]] if "Company Name" in idx and idx["Company Name"] < len(r) else ""
+            have.update(company_keys(nm))
         rows = []
         for n in names:
-            k = norm_company(n)
-            if k and k not in have:
-                have.add(k)
-                rows.append([n, "", "", "", "", "", "Auto-added: fill Classification (and Founded Year / Employee Count if it is a Startup)", today, "Unverified"])
+            keys = company_keys(n)
+            if not keys or any(k in have for k in keys):
+                continue
+            have.update(keys)
+            extra = (info or {}).get(keys[0], {})
+            note = "Auto-added: set Classification (and Founding Year / Employee Count for a Startup), then Verification Status = Verified"
+            if extra.get("employees"):
+                note += f". Job source reported {extra['employees']} employees (unverified)"
+            rec = {"Company Name": n, "Normalised Company Name": keys[0], "Verification Status": "Unverified", "Last Updated": today,
+                   "Notes": note, "Suggested Classification": extra.get("suggested", "")}
+            rows.append([rec.get(h_canon, "") for h_canon in [REGISTRY_ALIASES.get(h, h) for h in header]])
         if rows:
-            self._retry_call(self.ws[S.TAB_REGISTRY].append_rows, rows, value_input_option="RAW")
+            self._retry_call(w.append_rows, rows, value_input_option="RAW")
         return len(rows)
 
+    # ---------------------------------------------------- run history
+    def next_run_number(self) -> int:
+        if self._run_no is None:
+            vals = self._retry_call(self.ws[S.TAB_RUNS].col_values, 1)[1:]
+            nums = [int(float(v)) for v in vals if str(v).strip().replace(".", "", 1).isdigit()]
+            self._run_no = max(nums, default=0)
+        self._run_no += 1
+        return self._run_no
+
+    def append_run_history(self, rows: list[list[str]]) -> None:
+        self._guard("append run history")
+        if rows:
+            self._retry_call(self.ws[S.TAB_RUNS].append_rows, rows, value_input_option="RAW")
+
+    def _history_rows(self) -> list[dict[str, str]]:
+        values = self._retry_call(self.ws[S.TAB_RUNS].get_all_values)
+        if len(values) < 2:
+            return []
+        h = values[0]
+        return [{c: (r[i] if i < len(r) else "") for i, c in enumerate(h)} for r in values[1:] if any(r)]
+
     def load_recent_stats(self, limit: int = 600) -> list[list[str]]:
-        values = self._retry_call(self.ws[S.TAB_STATS].get_all_values)
-        return [r for r in values[1:] if any(r)][-limit:]
+        """Connector records of earlier runs in the layout monitoring expects: [date, time, connector, source, status, jobs]."""
+        out = []
+        for r in self._history_rows():
+            if r.get("Record Type") == "Connector":
+                out.append([r.get("Run Date", ""), r.get("Start Time (UTC)", ""), r.get("Source", ""), r.get("Source", ""),
+                            r.get("Run Status", "").lower(), r.get("Jobs Fetched", "0")])
+        return out[-limit:]
 
     def load_recent_alerts(self, limit: int = 400) -> list[list[str]]:
-        values = self._retry_call(self.ws[S.TAB_LOGS].get_all_values)
-        return [r for r in values[1:] if len(r) > 2 and r[2] == "alert"][-limit:]
+        """Alert records in the layout monitoring expects: [timestamp, level, 'alert', message]."""
+        out = []
+        for r in self._history_rows():
+            if r.get("Record Type") == "Alert":
+                out.append([f"{r.get('Run Date', '')} {r.get('Start Time (UTC)', '')}".strip(), "WARNING", "alert", r.get("Error Summary", "")])
+        return out[-limit:]
 
+    def append_stats(self, rows: list[list[str]]) -> None:
+        """Legacy hook: statistics now go to Run History through ``append_run_history``."""
+        self._guard("append statistics")
+        return None
+
+    def append_logs(self, rows: list[list[str]]) -> None:
+        """Only the alert records of the legacy log feed are kept (needed for alert de-duplication); full logs stay in GitHub Actions."""
+        self._guard("append alert records")
+        alerts = [r for r in rows if len(r) > 3 and r[2] == "alert"]
+        if not alerts:
+            return
+        n = self._run_no or 0
+        out = []
+        for r in alerts:
+            date, _, t = str(r[0]).partition(" ")
+            row = [""] * len(S.RUN_HEADERS)
+            row[0], row[1], row[3], row[4] = n, "Alert", date, t
+            row[S.RUN_HEADERS.index("Error Summary")] = str(r[3])[:300]
+            row[S.RUN_HEADERS.index("Key")] = f"{n}|alert:{abs(hash(str(r[3]))) % 10**8}"
+            out.append(row)
+        self._retry_call(self.ws[S.TAB_RUNS].append_rows, out, value_input_option="RAW")
+
+    # -------------------------------------------------------- AI cache
     def load_ai_cache(self) -> list[dict[str, str]]:
         values = self._retry_call(self.ws[S.TAB_AI_CACHE].get_all_values)
         if len(values) < 2:
@@ -390,7 +581,7 @@ class GoogleSheetsStore:
         return [{h: (r[i] if i < len(r) else "") for i, h in enumerate(header)} for r in values[1:] if any(r)]
 
     def save_ai_cache(self, rows: list[list[str]]) -> None:
-        """Rewrites only the small cache tab (never touches job data)."""
+        """Rewrites only the small hidden cache tab (never touches job data)."""
         self._guard("write the AI cache")
         w = self.ws[S.TAB_AI_CACHE]
         self._retry_call(w.batch_clear, ["A2:E"])
@@ -400,13 +591,3 @@ class GoogleSheetsStore:
                 self._retry_call(w.add_rows, need - w.row_count)
             for off in range(0, len(rows), 500):
                 self._retry_call(w.update, range_name=f"A{off + 2}", values=rows[off: off + 500], value_input_option="RAW")
-
-    def append_stats(self, rows: list[list[str]]) -> None:
-        self._guard("append statistics")
-        if rows:
-            self._retry_call(self.ws[S.TAB_STATS].append_rows, rows, value_input_option="RAW")
-
-    def append_logs(self, rows: list[list[str]]) -> None:
-        self._guard("append logs")
-        if rows:
-            self._retry_call(self.ws[S.TAB_LOGS].append_rows, rows[:400], value_input_option="RAW")

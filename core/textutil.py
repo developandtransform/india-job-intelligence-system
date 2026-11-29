@@ -53,6 +53,19 @@ def norm_company(name: str | None) -> str:
     return re.sub(r"\s+", " ", n).strip()
 
 
+def company_keys(name: str | None) -> list[str]:
+    """Every comparison key for one company name, most specific first: the normalised name and the same name with the
+    spaces removed ("JPMorganChase" = "JP Morgan Chase", "Lowe's" = "Lowes"). Parenthetical notes such as "(India)" or
+    "(a Fujitsu company)" never take part in the match."""
+    base = re.sub(r"\([^)]*\)", " ", str(name or ""))
+    n = norm_company(base) or norm_company(name)
+    keys = [n] if n else []
+    compact = n.replace(" ", "")
+    if compact and compact != n:
+        keys.append(compact)
+    return keys
+
+
 def canonical_url(url: str | None) -> str:
     """Strip tracking parameters, fragments, trailing slashes and www so equal links compare equal."""
     if not url:

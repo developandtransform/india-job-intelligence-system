@@ -25,7 +25,7 @@ def ev(text, title="Executive", **kw):
     ("Experience: 2-4 years", EXCL),
     ("2 to 4 years of experience", EXCL),
     ("Experience: 3-5 years", EXCL),
-    ("3+ years of experience", EXCL),
+    ("3+ years of experience", VER),   # spec table: an open-ended "3+" is a minimum, the real requirement is unknown -> verify
     ("Experience: 4+ years", EXCL),
     ("5+ years of experience", EXCL),
     ("Experience: 0-5 years", EXCL),

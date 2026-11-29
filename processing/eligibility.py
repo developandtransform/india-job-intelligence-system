@@ -22,6 +22,7 @@ from datetime import date
 from config.settings import Settings
 from core.models import Job
 from core.textutil import fmt_num, parse_num, short_hash
+from processing import categories as C
 from processing import experience_filter as xf
 from processing import salary_filter as sf
 from config.profile import FUNCTIONS
@@ -46,11 +47,13 @@ class EvalContext:
 
 
 def _exp_display(j: Job) -> str:
+    """What the sheet / e-mail shows. A stored label wins for conflicts and senior titles so that a contradictory pair
+    (12+ in the title, 2+ in the text) can never collapse into one misleading number."""
+    if j.exp_source.endswith("conflict") or j.exp_source == "title-seniority":
+        return j.exp_display
     if j.exp_min == "" and j.exp_max == "":
         return j.exp_display if j.exp_source else ""
-    if j.exp_max == "":
-        return f"{j.exp_min}+ yrs"
-    return f"{j.exp_min} yrs" if j.exp_min == j.exp_max else f"{j.exp_min}-{j.exp_max} yrs"
+    return xf.fmt_requirement(parse_num(j.exp_min), parse_num(j.exp_max), j.exp_max == "")
 
 
 log = logging.getLogger("eligibility")
@@ -68,7 +71,7 @@ def _ruled_out_without_ai(j: Job, ctx: EvalContext, check_experience: bool = Tru
         return True
     if check_experience:
         res = xf.evaluate_experience(j.title, j.full_description, j.hint_exp_text, j.hint_exp_min, j.hint_exp_max,
-                                     s.maximum_experience_years, j.job_kind)
+                                     s.maximum_experience_years, j.job_kind, getattr(s, "reject_senior_titles", True))
         if res.status == xf.EXCLUDED:
             return True
     comp = sf.resolve_compensation(j.hint_salary, f"{j.title}\n{j.full_description}", j.job_kind == "Internship")
@@ -76,7 +79,7 @@ def _ruled_out_without_ai(j: Job, ctx: EvalContext, check_experience: bool = Tru
         return sf.evaluate_internship(comp, s.minimum_internship_stipend_inr_monthly,
                                       sf.internship_duration_months(j.full_description)).status == sf.EXCLUDED
     if j.job_kind == "Full-time":
-        return sf.evaluate_fulltime(comp, s.minimum_ctc_lpa).status == sf.EXCLUDED
+        return sf.evaluate_fulltime(comp, s.minimum_ctc_lpa, s.monthly_ctc_reject_margin).status == sf.EXCLUDED
     return False
 
 
@@ -98,7 +101,8 @@ def ai_allowed(j: Job, ctx: EvalContext, check_experience: bool = True) -> bool:
 
 def _extract_experience(j: Job, ctx: EvalContext) -> None:
     limit = ctx.settings.maximum_experience_years
-    res = xf.evaluate_experience(j.title, j.full_description, j.hint_exp_text, j.hint_exp_min, j.hint_exp_max, limit, j.job_kind)
+    res = xf.evaluate_experience(j.title, j.full_description, j.hint_exp_text, j.hint_exp_min, j.hint_exp_max, limit, j.job_kind,
+                                 getattr(ctx.settings, "reject_senior_titles", True))
     if res.status == xf.VERIFY and not res.source and ctx.ai and ai_allowed(j, ctx, check_experience=False):
         quote = ctx.ai.find_experience_quote(j.title, j.full_description, _job_key(j))
         if quote:
@@ -107,13 +111,17 @@ def _extract_experience(j: Job, ctx: EvalContext) -> None:
                 ai_res.source = "gemini (quote verified)"
                 res = ai_res
     j.exp_min, j.exp_max = res.min_str, res.max_str
-    j.exp_source = res.source + ("-conflict" if res.status == xf.VERIFY and res.source else "")
-    j.exp_display = (res.text or "")[:120]
+    j.exp_source = res.source + ("-conflict" if res.conflict else "")
+    j.exp_display = (res.display or res.text or "")[:120]
 
 
 def _rederive_experience(j: Job, limit: float) -> tuple[str, str]:
-    if not j.exp_source or j.exp_source.endswith("conflict"):
-        return xf.VERIFY, "no explicit or consistent experience requirement found"
+    if not j.exp_source:
+        return xf.VERIFY, "no explicit experience requirement found"
+    if j.exp_source.endswith("conflict"):
+        return xf.VERIFY, "contradictory experience statements (" + (j.exp_display or "see description") + ")"
+    if j.exp_source == "title-seniority":
+        return xf.EXCLUDED, j.exp_display + ": no experience requirement stated"
     lo, hi = parse_num(j.exp_min), parse_num(j.exp_max)
     return xf.classify_bounds(lo, hi, hi is None, limit)
 
@@ -197,7 +205,7 @@ def evaluate_job(j: Job, ctx: EvalContext) -> None:
             exclusions.append("Unpaid internship" if res.disclosure == sf.UNPAID else
                               f"Internship stipend below ₹{s.minimum_internship_stipend_inr_monthly:,.0f}/month")
     elif j.job_kind == "Full-time":
-        res = sf.evaluate_fulltime(comp, s.minimum_ctc_lpa)
+        res = sf.evaluate_fulltime(comp, s.minimum_ctc_lpa, s.monthly_ctc_reject_margin)
         j.sal_status = res.status
         j.stipend_status = ""
         j.ctc_min_lpa, j.ctc_max_lpa = fmt_num(res.ctc_min_lpa and round(res.ctc_min_lpa, 2)), fmt_num(res.ctc_max_lpa and round(res.ctc_max_lpa, 2))
@@ -233,31 +241,49 @@ def evaluate_job(j: Job, ctx: EvalContext) -> None:
     j.match_explanation = sc.explanation
 
     # ---------------- category
+    if cres.unknown and not exclusions:
+        # only companies behind a job that survives every other hard rule are worth a manual look: this keeps the
+        # Company Registry limited to employers you could actually apply to (not every rejected posting's employer)
+        ctx.registry.note_unknown(j.company, cres.suggestion, str(j.hint_company.get("employees") or "") if j.hint_company else "",
+                                  str(j.hint_company.get("founded_year") or "") if j.hint_company else "")
     j.exclusion_reason = "; ".join(exclusions)
     j.verification_flags = "; ".join(flags)
+    j.verify_tags = verification_tags(flags)
     if exclusions:
-        j.category = "Excluded"
+        j.category = C.EXCLUDED
     elif exp_status == xf.VERIFY:
-        j.category = "Experience Verification Required"
+        j.category = C.EXPERIENCE_VERIFY
     elif location_unclear:
-        j.category = "Location Verification Required"
+        j.category = C.LOCATION_VERIFY
     elif cres.status == "Verification Required":
-        j.category = "Company Verification Required"
+        j.category = C.COMPANY_VERIFY
     elif comp_status == sf.VERIFY:
-        j.category = "Salary Verification Required"
+        j.category = C.SALARY_VERIFY
     elif comp_status == sf.UNDISCLOSED:
-        j.category = "Salary Undisclosed"
+        j.category = C.SALARY_UNDISCLOSED
     elif j.job_kind == "Internship":
-        j.category = "Paid Internships"
+        j.category = C.INTERNSHIP
     elif sc.score >= s.strong_match_min_score:
-        j.category = "Strong Matches"
+        j.category = C.STRONG
     elif sc.score >= s.possible_match_min_score:
-        j.category = "Possible Matches"
+        j.category = C.POSSIBLE
     else:
-        j.category = "Excluded"
+        j.category = C.EXCLUDED
         j.exclusion_reason = f"Irrelevant position (match score {sc.score} below {s.possible_match_min_score})"
     j.content_hash = material_hash(j)
     j.dirty = False
+
+
+def verification_tags(flags: list[str]) -> str:
+    """'Experience | Salary | Company': every kind of fact still unverified, so a second problem is never hidden behind the
+    one that decided the category."""
+    tags: list[str] = []
+    for f in flags:
+        head = f.split(":", 1)[0].strip()
+        tag = "Salary" if head in ("Salary", "Stipend") else ("Function" if head.startswith("Function") else head)
+        if tag and tag not in tags:
+            tags.append(tag)
+    return " | ".join(tags)
 
 
 def material_hash(j: Job) -> str:
@@ -268,5 +294,5 @@ def material_hash(j: Job) -> str:
 
 def is_out_of_scope(j: Job) -> bool:
     """True when the job is outside India / not our functions / unsupported type (counted, not stored)."""
-    return j.category == "Excluded" and any(r in j.exclusion_reason for r in
+    return j.category == C.EXCLUDED and any(r in j.exclusion_reason for r in
                                             ("Location restriction", "Irrelevant position", "Other: employment"))

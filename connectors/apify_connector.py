@@ -380,16 +380,24 @@ class ApifyConnector(Connector):
     def fetch(self, result: ConnectorResult, deadline: float) -> None:
         s = self.settings
         queries = select_queries(max(s.apify_max_queries_per_actor * 4, 4))
+        # The limits really in effect, printed on every run (never a token): this is the line to check when a result count surprises you.
+        log.info("Apify effective settings: actors=%s max_results=%s per_actor_cap=$%.2f approved_budget=$%.2f queries_per_actor=%d timeout=%ds tokens=%d",
+                 ",".join(s.enabled_apify_actors()) or "none", {k: s.apify_max_results.get(k) for k in s.enabled_apify_actors()},
+                 s.apify_max_usd_per_actor, s.apify_approved_max_usd_per_run, s.apify_max_queries_per_actor,
+                 s.apify_run_timeout_seconds, len(self.pool))
         for key in s.enabled_apify_actors():
             spec = ACTORS[key]
-            stats = {"items": 0, "jobs": 0, "cost_usd": 0.0, "runs": 0, "skipped": ""}
+            stats = {"items": 0, "jobs": 0, "cost_usd": 0.0, "runs": 0, "skipped": "", "requested": 0}
             self.per_actor_stats[key] = stats
+            sub = result.stat(f"apify:{key}")
             term_list = [q for q, _kind in queries][: s.apify_max_queries_per_actor]
             for term in term_list:
                 limit_wanted = s.apify_max_results.get(key) or 50
                 limit, max_usd = self.tracker.plan(spec, limit_wanted, self.tracker.per_actor.get(key, 0.0))
+                stats["requested"] += max(limit, 0)
                 if limit < 1:
                     stats["skipped"] = "budget exhausted"
+                    sub["errors"] += 1
                     result.errors.append(f"apify:{key}: skipped, budget exhausted (spent ${self.tracker.spent_usd:.4f} of ${self.tracker.approved_usd:.2f})")
                     break
                 payload = {**spec.build_input(term, limit), **s.apify_input_json.get(key, {})}
@@ -398,10 +406,14 @@ class ApifyConnector(Connector):
                 except ApifyStartRejected as exc:
                     # Every token was refused before a run existed: nothing was started, so nothing is charged. Stop this actor.
                     result.errors.append(f"apify:{key} '{term}': {self._redact(str(exc))}")
+                    sub["errors"] += 1
+                    sub["summary"] = "all Apify tokens refused (no run started, no cost)"
                     stats["skipped"] = "all Apify tokens refused (no run started, no cost)"
                     break
                 except Exception as exc:  # noqa: BLE001
                     result.errors.append(f"apify:{key} '{term}': {type(exc).__name__}: {self._redact(str(exc))[:200]}")
+                    sub["errors"] += 1
+                    sub["summary"] = f"{type(exc).__name__}; no retry of paid runs"
                     # FAIL SAFE: after an error we cannot know whether a paid run was started (e.g. the answer was lost).
                     # Count the most it could have cost and do NOT start another run for this actor - no automatic retry.
                     self.tracker.record(key, max_usd)
@@ -409,12 +421,15 @@ class ApifyConnector(Connector):
                     stats["skipped"] = "stopped after an error (no retry of paid runs)"
                     break
                 result.requests += 1
+                sub["requests"] += 1
                 cost = cost if cost > 0 else min(max_usd, spec.price_per_run + spec.price_per_result * len(items))   # conservative fallback
                 self.tracker.record(key, cost)
                 stats["runs"] += 1
                 stats["items"] += len(items)
                 stats["cost_usd"] = round(stats["cost_usd"] + cost, 5)
+                sub["jobs"] += 0
                 if status != "SUCCEEDED":
+                    sub["errors"] += 1
                     result.errors.append(f"apify:{key} '{term}': run ended as {status}")
                 for it in items:
                     result.raw_count += 1
@@ -423,5 +438,11 @@ class ApifyConnector(Connector):
                         job.raw["apify_actor"] = spec.actor_id
                         result.jobs.append(job)
                         stats["jobs"] += 1
+                        sub["jobs"] += 1
         result.cost_usd = round(self.tracker.spent_usd, 5)
-        result.note = "; ".join(f"{ACTORS[k].label}: {v['items']} items, ${v['cost_usd']:.4f}" for k, v in self.per_actor_stats.items())
+        for k, v in self.per_actor_stats.items():
+            sub = result.stat(f"apify:{k}")
+            sub["cost_usd"] = round(v["cost_usd"], 5)
+            sub["summary"] = sub["summary"] or f"limit {s.apify_max_results.get(k)}: requested {v['requested']}, received {v['items']}, ${v['cost_usd']:.4f}"
+        result.finish_stats()
+        result.note = "; ".join(f"{ACTORS[k].label}: {v['items']} items (limit {s.apify_max_results.get(k)}), ${v['cost_usd']:.4f}" for k, v in self.per_actor_stats.items())

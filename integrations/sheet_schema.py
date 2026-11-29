@@ -23,6 +23,64 @@ TAB_LOGS = "System Logs"
 TAB_AI_CACHE = "AI Cache"           # extra tab: remembered AI answers (see processing/ai_cache.py)
 TAB_REGISTRY = "Company Registry"      # extra tab (not in the original 13): where you record company facts
 
+# ======================================================================================================================
+# THE FOUR-TAB WORKBOOK (current design).  Visible: Dashboard, Jobs, Company Registry, Run History.  Hidden: AI Cache.
+# The TAB_* names above this block (All Jobs, New Today, ...) are the LEGACY 16-tab layout: they are still used to READ an
+# old workbook during migration and by the offline demo, but the live store never creates or writes them any more.
+# ======================================================================================================================
+TAB_DASHBOARD = "Dashboard"
+TAB_JOBS = "Jobs"
+TAB_RUNS = "Run History"
+VISIBLE_TABS = [TAB_DASHBOARD, TAB_JOBS, TAB_REGISTRY, TAB_RUNS]
+LIVE_TABS = [*VISIBLE_TABS, TAB_AI_CACHE]
+LEGACY_TABS = [TAB_ALL, "New Today", "Strong Matches", "Possible Matches", "Paid Internships", "Salary Undisclosed",
+               "Salary Verification Required", "Company Verification Required", "Experience Verification Required",
+               "Location Verification Required", "Applied", "Rejected and Closed", "Source Statistics", "System Logs"]
+
+# canonical (internal) column name -> header shown in the Jobs tab. Anything not listed keeps its internal name.
+JOBS_DISPLAY = {
+    "Internal Job ID": "Job ID", "Category": "Eligibility Category", "Full-time/Internship": "Employment Type",
+    "Employment Type": "Source Employment Type", "Experience Text": "Experience Requirement", "CTC LPA": "CTC (LPA)",
+    "Monthly Stipend INR": "Monthly Stipend", "First Seen Date": "First Seen", "Last Seen Date": "Last Seen",
+    "Direct Apply URL": "Direct Application URL", "Notes": "Personal Notes",
+}
+_JOBS_REVERSE = {v: k for k, v in JOBS_DISPLAY.items()}
+
+# the columns you work with, in reading order (canonical names). The remaining master columns follow, hidden.
+JOBS_PRIMARY = ["Internal Job ID", "Job Title", "Company", "Function", "Location", "Full-time/Internship", "Experience Text",
+                "CTC LPA", "Monthly Stipend INR", "Category", "Match Score", "Verification Flags", "Company Classification",
+                "Source", "Posted Date", "First Seen Date", "Last Seen Date", "Direct Apply URL", "Application Status",
+                "Applied Date", "Follow-up Date", "Notes"]
+JOBS_SECONDARY = ["Verification Tags", "Job Status", "Match Explanation", "Exclusion Reason", "Job URL"]   # visible, to the right
+JOBS_COLUMNS = [*JOBS_PRIMARY, *JOBS_SECONDARY, *[c for c in MASTER_COLUMNS if c not in JOBS_PRIMARY + JOBS_SECONDARY]]
+JOBS_HIDDEN = [c for c in JOBS_COLUMNS if c not in JOBS_PRIMARY + JOBS_SECONDARY]
+assert set(JOBS_COLUMNS) == set(MASTER_COLUMNS) and len(JOBS_COLUMNS) == len(MASTER_COLUMNS)
+
+
+def display(canonical: str) -> str:
+    """Header text for a master column in the Jobs tab."""
+    return JOBS_DISPLAY.get(canonical, canonical)
+
+
+def canonical(header: str) -> str:
+    """Master column behind a Jobs-tab header (accepts a display name or an internal name)."""
+    h = str(header).strip()
+    return _JOBS_REVERSE.get(h, h)
+
+
+JOBS_HEADERS = [display(c) for c in JOBS_COLUMNS]
+
+RUN_HEADERS = ["Run #", "Record Type", "Run ID", "Run Date", "Start Time (UTC)", "Completion Time (UTC)", "Run Status", "Source",
+               "Jobs Fetched", "Unique Jobs", "New Jobs", "Updated Jobs", "Rejected Jobs", "Strong Matches", "Possible Matches",
+               "Verification Queue", "Email Count", "Email Status", "Apify Spend (USD)", "Requests", "Errors", "Duration (s)",
+               "Error Summary", "Key"]
+RUN_RECORD_TYPES = ("Run", "Connector", "Source", "Alert")      # run summary | one connector | one sub-source of a connector | an e-mailed alert
+
+NEW_REGISTRY_HEADERS = ["Company Name", "Normalised Company Name", "Classification", "Founding Year", "Employee Count", "Evidence URL",
+                        "Verification Status", "Verified By", "Last Updated", "Notes", "Suggested Classification"]
+REGISTRY_STATUS_CHOICES = ["Verified", "Unverified", "Needs review"]
+JOB_STATUS_CHOICES = ["Active", "Possibly Closed", "Closed"]
+
 TAB_ORDER = [TAB_ALL, TAB_NEW, TAB_STRONG, TAB_POSSIBLE, TAB_INTERN, TAB_SAL_UNDISC, TAB_SAL_VERIFY,
              TAB_COMPANY_VERIFY, TAB_EXP_VERIFY, TAB_LOC_VERIFY, TAB_APPLIED, TAB_REJECTED, TAB_STATS, TAB_LOGS, TAB_REGISTRY, TAB_AI_CACHE]
 

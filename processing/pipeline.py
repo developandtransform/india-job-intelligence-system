@@ -19,6 +19,7 @@ from processing import monitoring as mon
 from processing.lifecycle import MergeStats, merge_into_master
 from processing.normalizer import normalize_job
 from reports.daily_digest import Digest, build_digest
+from reports.run_history import build_run_rows
 
 log = logging.getLogger("pipeline")
 
@@ -96,6 +97,7 @@ def ai_stat_rows(today: str, ai, usage) -> list[list[str]]:
 def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], today: str | None = None,
                  log_buffer=None, send_mail: bool = True, ai=None) -> RunOutcome:
     today = today or today_in_zone(settings.timezone)
+    started = datetime.now(timezone.utc)
     out = RunOutcome(today)
     if settings.dry_run:
         # READ-ONLY: never create/repair tabs, headers or formatting. Problems are reported and the run stops safely.
@@ -169,7 +171,8 @@ def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], 
     out.ai_rows = ai_stat_rows(today, ai, ctx.usage)
     cost = round(sum(r.cost_usd for r in out.results), 4)
     out.summary = {
-        "fetched": sum(len(r.jobs) for r in out.results), "new": st.new, "dropped": st.dropped_out_of_scope,
+        "fetched": sum(len(r.jobs) for r in out.results), "unique": st.after_batch_dedup, "new": st.new, "updated": st.updated,
+        "dropped": st.dropped_out_of_scope,
         "closed": st.closed, "apify_cost_usd": cost,
         "sources": [{"name": r.name, "status": r.status, "jobs": len(r.jobs)} for r in out.results],
         "errors": [f"{r.name}: {e}" for r in out.results for e in r.errors[:3]],
@@ -195,7 +198,7 @@ def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], 
     out.save_info = store.save_master(jobs)
     store.write_views(S.build_views(jobs, today))
     if registry.pending:
-        out.registry_added = store.add_registry_names(list(registry.pending.values()), today)
+        out.registry_added = store.add_registry_names(list(registry.pending.values()), today, registry.pending_info)
     store.append_stats(_stat_rows(today, out.results, new_by_source, st.dropped_by_source) + out.ai_rows)
     if ai is not None and ai.cache.dirty:
         try:
@@ -218,6 +221,11 @@ def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], 
             log.warning(msg)
     else:
         out.email_status = "email disabled or skipped"
+    try:       # Run History: one compact summary row + connector/source rows (the Run row first). Never fails the run.
+        run_no = store.next_run_number()
+        store.append_run_history(build_run_rows(run_no, today, started, datetime.now(timezone.utc), out, digest.total, out.email_status))
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Could not write Run History (%s: %s)", type(exc).__name__, str(exc)[:120])
     now_iso = f"{today} {datetime.now(timezone.utc).strftime('%H:%M:%S')}"     # run date (not the clock) so alert de-duplication is consistent
     extra_logs = mon.change_log_rows(out.changes, now_iso)
     if out.alerts_due:

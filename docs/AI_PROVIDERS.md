@@ -82,7 +82,7 @@ the failure reason. It uses a few tokens of free quota. Exit code 1 if any provi
 
 ## What the statistics tab shows
 
-Every run adds rows with Connector = `AI` to **Source Statistics**: a `summary` row (jobs evaluated, jobs handled by rules
+Every run adds rows with Connector = `AI` to **Run History** (record types `Connector` / `Source`, source `ai` / `ai:<provider>`): a `summary` row (jobs evaluated, jobs handled by rules
 only, jobs requiring AI, total AI calls, cache hits, fallback attempts, skipped counts, estimated prompt tokens = characters/4)
 and one row per provider (model, calls, successes, failures, retries, whether it was switched off and why).
 Counts are measured during the run; only the token figure is an estimate.

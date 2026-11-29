@@ -1,12 +1,15 @@
 # Data dictionary
 
 ## Tabs
-`All Jobs` (master, permanent) · generated views: `New Today`, `Strong Matches`, `Possible Matches`, `Paid Internships`, `Salary Undisclosed`, `Salary Verification Required`, `Company Verification Required`, `Experience Verification Required`, `Location Verification Required` (extra), `Applied`, `Rejected and Closed` · `Source Statistics` and `System Logs` (append-only) · `Company Registry` (extra tab, you edit it) · `AI Cache` (extra technical tab, written by the program; safe to clear).
+Four visible tabs and one hidden one:
+`Dashboard` (live formulas) - `Jobs` (the single master database) - `Company Registry` (you edit it) - `Run History` (append-only) - `AI Cache` (hidden, written by the program, safe to ignore).
 
-View tabs are overwritten on every run: **edit Application Status and Notes only in `All Jobs`.** Views show at most 2,000 rows each.
+There are no generated category tabs. Use the **filter views** of the Jobs tab (Data > Filter views): New Today, Strong Matches, Possible Matches, Paid Internships, Needs Verification, Saved, Applied, Interviews, Offers, Rejected, Closed.
 
-## `All Jobs` columns
-Columns A and B are yours; the program never writes them for existing rows. The columns marked *hidden* are internal and hidden by default on newly created sheets.
+## `Jobs` columns
+The sheet shows display names (left) for these internal columns (right): Job ID = Internal Job ID; Eligibility Category = Category; Employment Type = Full-time/Internship; Source Employment Type = the raw Employment Type; Experience Requirement = Experience Text; CTC (LPA) = CTC LPA; Monthly Stipend = Monthly Stipend INR; First Seen / Last Seen = First/Last Seen Date; Direct Application URL = Direct Apply URL; Personal Notes = Notes. Visible, in order: Job ID, Job Title, Company, Function, Location, Employment Type, Experience Requirement, CTC (LPA), Monthly Stipend, Eligibility Category, Match Score, Verification Flags, Company Classification, Source, Posted Date, First Seen, Last Seen, Direct Application URL, **Application Status, Applied Date, Follow-up Date, Personal Notes (yours)**, then Verification Tags, Job Status, Match Explanation, Exclusion Reason, Job URL. Every other column is technical and **hidden** (not deleted). New columns: *Applied Date*, *Follow-up Date*, *Verification Tags* (which facts still need checking: Experience | Salary | Company | Location).
+
+The older table below lists the internal columns (the numbering is the legacy order; the live order is the one above).
 
 | # | Column | Meaning |
 |---|---|---|
@@ -82,8 +85,7 @@ Columns A and B are yours; the program never writes them for existing rows. The 
 | 70 | Raw Data *(hidden)* | Small JSON of source extras (hidden) |
 
 ## Other tabs
-- **Source Statistics**: one row per connector per run (status, jobs fetched, new, dropped, requests, cost USD, seconds, errors).
-- **System Logs**: INFO+ log lines of the run (secrets redacted). Also component `change` (field changes of existing jobs: category, status, CTC, stipend, experience, location; max 200 per run) and `alert` (alerts already e-mailed, used so the same issue is not mailed daily).
-- **Source Statistics, rows with Connector = `AI`**: one `summary` row (total AI calls, cache hits, jobs handled by rules only, jobs requiring AI, fallback attempts, skipped counts, estimated prompt tokens = chars/4) and one row per provider (model, calls, successes, failures, retries, switched-off reason). Counts are measured in the run.
+- **Run History** (columns: Run #, Record Type, Run ID, Run Date, Start/Completion Time (UTC), Run Status, Source, Jobs Fetched, Unique Jobs, New Jobs, Updated Jobs, Rejected Jobs, Strong Matches, Possible Matches, Verification Queue, Email Count, Email Status, Apify Spend (USD), Requests, Errors, Duration (s), Error Summary, Key[hidden]). Record types: **Run** = one summary per run (written first); **Connector** = jobspy / ats / career_pages / apify / ai; **Source** = a sub-source (`jobspy:linkedin`, `ats:workday`, `apify:naukri`, `ai:groq`); **Alert** = an alert e-mail already sent (so the same issue is not mailed daily). Definitions: *Jobs Fetched* = raw postings returned; *Unique Jobs* = after cross-source de-duplication; *New Jobs* = stored for the first time; *Updated Jobs* = already stored, seen again with changes; *Rejected Jobs* = today's new jobs rejected by the rules + jobs dropped as out of scope; *Strong/Possible Matches* = first seen in this run; *Verification Queue* = ACTIVE jobs in any verification category at the end of the run (the whole backlog); *Email Count* = jobs listed in that e-mail. Debug logs are not stored; they stay in the GitHub Actions log.
+- **Dashboard**: formulas only (see README section 11).
 - **AI Cache**: `Key` (hash of the text sent), `Kind`, `Result (JSON)`, `Last Used`, `Hits`. No API keys or personal data; entries expire after 45 days.
-- **Company Registry**: Company, Classification, Founded Year, Employee Count, Evidence / Source URL, Verified By, Notes, Last Updated (used as the verification date), Verification Status (Verified = evidence URL present; otherwise Unverified / User-provided). Unknown companies are added automatically with blank facts; fill them in and the next run uses them.
+- **Company Registry**: Company Name, Normalised Company Name (the matching key), Classification, Founding Year, Employee Count, Evidence URL, Verification Status, Verified By, Last Updated, Notes, Suggested Classification (an UNCONFIRMED suggestion from the bundled seed; it counts only after you set Verification Status = Verified). Your rows always win over the seed; AI output never overwrites a row. Old header names (Company, Founded Year, Evidence / Source URL) are still understood.

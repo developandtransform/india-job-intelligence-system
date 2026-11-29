@@ -25,6 +25,8 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_PATH = PROJECT_ROOT / ".env"
 
 APIFY_ACTORS = ("linkedin", "naukri", "iimjobs", "glassdoor", "google_jobs", "workday")
+# Conservative built-in result limits (used only when APIFY_MAX_RESULTS_<ACTOR> is not set). Workday: the Actor itself enforces 200.
+APIFY_DEFAULT_RESULTS = {"linkedin": 20, "naukri": 20, "iimjobs": 20, "glassdoor": 50, "google_jobs": 20, "workday": 200}
 
 
 def _truthy(value: str | None, default: bool = False) -> bool:
@@ -91,9 +93,9 @@ class Settings:
     apify_enable: dict[str, bool] = field(default_factory=dict)
     apify_max_results: dict[str, int] = field(default_factory=dict)
     apify_approved_max_usd_per_run: float = 0.0
-    apify_max_usd_per_actor: float = 0.5
+    apify_max_usd_per_actor: float = 0.25
     apify_run_timeout_seconds: int = 600
-    apify_max_queries_per_actor: int = 2
+    apify_max_queries_per_actor: int = 1
     apify_input_json: dict[str, dict] = field(default_factory=dict)
     # --- Gemini ---
     gemini_api_key: str = ""
@@ -148,6 +150,8 @@ class Settings:
     minimum_ctc_lpa: float = 8.0
     minimum_internship_stipend_inr_monthly: float = 10000.0
     maximum_experience_years: float = 3.0
+    reject_senior_titles: bool = True      # Director / VP / Head-of titles with no stated experience are rejected, not queued
+    monthly_ctc_reject_margin: float = 1.5  # a per-month full-time figure is rejected only if annualised x this factor is still below the minimum CTC
     startup_min_age_years: float = 5.0
     startup_min_employees: int = 90
     company_seed_mode: str = "strict"    # strict (default) = the unverified bundled seed never decides eligibility; flag = use it but flag every job
@@ -282,6 +286,38 @@ def read_env_file(path: Path) -> dict[str, str | None]:
     return dict(dotenv_values(stream=io.StringIO(text)))
 
 
+def explicit_keys(env_path: Path | None = None, environ: dict[str, str] | None = None) -> set[str]:
+    """Names that are really SET (non-empty) in the .env file or the process environment. Used by ``show-config`` to tell a
+    value you configured from a built-in default - the key to understanding why a limit is what it is."""
+    path = env_path or ENV_PATH
+    values: dict[str, str | None] = {}
+    if path.exists():
+        values.update(read_env_file(path))
+    values.update(os.environ if environ is None else environ)
+    return {k for k, v in values.items() if v not in (None, "")}
+
+
+def apify_report(settings: "Settings", explicit: set[str] | None = None) -> list[str]:
+    """Human-readable lines describing every Apify setting in effect. Never contains a token (only how many there are)."""
+    def src(name: str) -> str:
+        return "" if explicit is None else ("  [set in .env / secret]" if name in explicit else "  [DEFAULT - not set]")
+    s = settings
+    lines = [f"  APIFY_ENABLED                  = {s.apify_enabled}{src('APIFY_ENABLED')}",
+             f"  Apify tokens configured = {len(s.apify_token_list)}  (APIFY_TOKENS / APIFY_TOKEN; values never shown)",
+             f"  APIFY_APPROVED_MAX_USD_PER_RUN = {s.apify_approved_max_usd_per_run:g}{src('APIFY_APPROVED_MAX_USD_PER_RUN')}",
+             f"  APIFY_MAX_USD_PER_ACTOR        = {s.apify_max_usd_per_actor:g}{src('APIFY_MAX_USD_PER_ACTOR')}",
+             f"  APIFY_MAX_QUERIES_PER_ACTOR    = {s.apify_max_queries_per_actor}{src('APIFY_MAX_QUERIES_PER_ACTOR')}",
+             f"  APIFY_RUN_TIMEOUT_SECONDS      = {s.apify_run_timeout_seconds}{src('APIFY_RUN_TIMEOUT_SECONDS')}"]
+    allowed = set(s.enabled_apify_actors())
+    for a in APIFY_ACTORS:
+        flag = "ON " if s.apify_enable.get(a) else "off"
+        run = "WILL RUN" if a in allowed else "will not run"
+        lines.append(f"  {a:<12} enable={flag}  max_results={s.apify_max_results.get(a):<4}{src('APIFY_MAX_RESULTS_' + a.upper())}  -> {run}")
+    if s.apify_enabled and not allowed:
+        lines.append("  NOTE: APIFY_ENABLED=true but no actor is allowed to run (check tokens, the approved budget and the per-actor switches).")
+    return lines
+
+
 def load_settings(env_path: Path | None = None, environ: dict[str, str] | None = None) -> Settings:
     """Build Settings from the root .env file, overridden by real environment variables.
 
@@ -312,11 +348,11 @@ def load_settings(env_path: Path | None = None, environ: dict[str, str] | None =
         apify_tokens=tuple(parse_token_list(g("APIFY_TOKENS"))),
         apify_enabled=_truthy(g("APIFY_ENABLED"), False),
         apify_enable={a: _truthy(g(f"APIFY_ENABLE_{a.upper()}"), False) for a in APIFY_ACTORS},
-        apify_max_results={a: max(1, _int(g(f"APIFY_MAX_RESULTS_{a.upper()}"), 50)) for a in APIFY_ACTORS},
+        apify_max_results={a: max(1, _int(g(f"APIFY_MAX_RESULTS_{a.upper()}"), APIFY_DEFAULT_RESULTS[a])) for a in APIFY_ACTORS},
         apify_approved_max_usd_per_run=max(0.0, _num(g("APIFY_APPROVED_MAX_USD_PER_RUN"), 0.0)),
-        apify_max_usd_per_actor=max(0.0, _num(g("APIFY_MAX_USD_PER_ACTOR"), 0.5)),
+        apify_max_usd_per_actor=max(0.0, _num(g("APIFY_MAX_USD_PER_ACTOR"), 0.25)),
         apify_run_timeout_seconds=_int(g("APIFY_RUN_TIMEOUT_SECONDS"), 600),
-        apify_max_queries_per_actor=max(1, _int(g("APIFY_MAX_QUERIES_PER_ACTOR"), 2)),
+        apify_max_queries_per_actor=max(1, _int(g("APIFY_MAX_QUERIES_PER_ACTOR"), 1)),
         apify_input_json={a: _json_obj(g(f"APIFY_INPUT_JSON_{a.upper()}")) for a in APIFY_ACTORS},
         gemini_api_key=(g("GEMINI_API_KEY") or "").strip(),
         gemini_enabled=_truthy(g("GEMINI_ENABLED"), True),
@@ -366,6 +402,8 @@ def load_settings(env_path: Path | None = None, environ: dict[str, str] | None =
         minimum_ctc_lpa=_num(g("MINIMUM_CTC_LPA"), 8.0),
         minimum_internship_stipend_inr_monthly=_num(g("MINIMUM_INTERNSHIP_STIPEND_INR_MONTHLY"), 10000.0),
         maximum_experience_years=_num(g("MAXIMUM_EXPERIENCE_YEARS"), 3.0),
+        reject_senior_titles=_truthy(g("REJECT_SENIOR_TITLES"), True),
+        monthly_ctc_reject_margin=max(1.0, _num(g("MONTHLY_CTC_REJECT_MARGIN"), 1.5)),
         startup_min_age_years=_num(g("STARTUP_MIN_AGE_YEARS"), 5.0),
         startup_min_employees=_int(g("STARTUP_MIN_EMPLOYEES"), 90),
         strong_match_min_score=_int(g("STRONG_MATCH_MIN_SCORE"), 70),

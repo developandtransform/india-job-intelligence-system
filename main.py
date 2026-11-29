@@ -6,6 +6,11 @@
   python main.py check-ai  send one tiny real request to the AI provider(s)
   python main.py discover-boards  verify candidate ATS boards (writes a CSV to review; edits nothing)
   python main.py registry-queue   companies to verify first, by number of relevant jobs
+  python main.py migrate-sheet   PREVIEW of the one-time move from the 16-tab workbook to the four-tab layout (changes nothing)
+  python main.py migrate-sheet --apply --confirm MIGRATE   do it (writes a local backup first; hides, never deletes, the old tabs)
+  python main.py migrate-sheet --restore-registry <backup folder>   recover the Company Registry from a migration backup (preview; add --apply --confirm RESTORE)
+  python main.py setup-sheet   refresh Dashboard, filter views, formats and dropdowns of the four-tab workbook
+  python main.py registry-suggest   fill 'Suggested Classification' in the Company Registry from the bundled seed (you still confirm)
   python main.py show-config  print non-secret AI settings and the number of Apify tokens (never their values)
   python main.py run       the real daily run
   python main.py run --dry-run   fetch + evaluate, write nothing, send nothing
@@ -66,6 +71,98 @@ def cmd_demo(args) -> int:
     print(f"\nDemo output written to {folder}/ ({len(files)} CSV files + digest_preview.html). Sample data is invented.")
     for j in sorted(out.jobs, key=lambda x: -x.match_score):
         print(f"  [{j.category:<32}] {j.title} @ {j.company}: {j.match_explanation[:90]}")
+    return 0
+
+
+def _sheet_store():
+    from integrations.google_sheets import GoogleSheetsStore
+    settings = load_settings()
+    setup_logging(settings.log_level, settings.secret_values())
+    problems = settings.validate(need_sheets=True, need_email=False)
+    if problems:
+        print("Fix .env first:\n- " + "\n- ".join(problems))
+        return settings, None
+    store = GoogleSheetsStore(settings)
+    store.connect()
+    return settings, store
+
+
+def cmd_migrate_sheet(args) -> int:
+    """Preview (default) or apply the one-time migration. See docs/MIGRATION.md."""
+    from config.settings import PROJECT_ROOT as ROOT
+    from integrations.migration import CONFIRM_WORD, RESTORE_WORD, MigrationBlocked, Migrator
+    from processing.pipeline import today_in_zone
+    settings, store = _sheet_store()
+    if store is None:
+        return 1
+    mig = Migrator(store, Path(args.backup_dir) if args.backup_dir else ROOT / "migration_backup")
+    if args.restore_registry:                                   # recovery of the Company Registry from a migration backup
+        try:
+            info = mig.restore_registry(args.restore_registry, (args.confirm or "") if args.apply else None)
+        except PermissionError as exc:
+            print(exc)
+            return 2
+        except (RuntimeError, OSError, ValueError, KeyError) as exc:
+            print("RESTORE REFUSED:", exc)
+            return 1
+        print(f"Backup holds {info['backup_rows']} company rows; the sheet's registry has {info['live_rows_now']} now.")
+        if info["restored"]:
+            print("Company Registry restored from the backup and read back successfully. Now run:  python main.py migrate-sheet  (preview) again.")
+        else:
+            print(f"PREVIEW ONLY - nothing was changed. To restore:  python main.py migrate-sheet --restore-registry \"{args.restore_registry}\" --apply --confirm {RESTORE_WORD}")
+        return 0
+    plan, values = mig.preview(today_in_zone(settings.timezone), args.accept_empty_registry)
+    print("\n".join(plan.summary()))
+    if plan.blocking:
+        print("\nNothing was changed. The migration cannot be applied until the BLOCKING items above are resolved in the sheet.")
+        return 3
+    if not args.apply:
+        print(f"\nPREVIEW ONLY - nothing was changed. To apply:  python main.py migrate-sheet --apply --confirm {CONFIRM_WORD}")
+        return 0
+    try:
+        problems = mig.apply(plan, values, args.confirm or "")
+    except PermissionError as exc:
+        print(exc)
+        return 2
+    except MigrationBlocked as exc:
+        print(exc, *[f"  BLOCKING: {p}" for p in exc.problems], sep="\n")
+        return 3
+    if problems:
+        print("\nMIGRATION FINISHED BUT VALIDATION FOUND PROBLEMS (the old tabs are untouched - see docs/MIGRATION.md 'Rollback'):")
+        print("\n".join(f"  - {p}" for p in problems))
+        return 1
+    print("\nMIGRATION VERIFIED: every job, status, note and company is in the new tabs. Old tabs are hidden, not deleted.")
+    return 0
+
+
+def cmd_setup_sheet(args) -> int:
+    settings, store = _sheet_store()
+    if store is None:
+        return 1
+    if store.is_legacy():
+        print("The workbook still has the old layout. Run:  python main.py migrate-sheet")
+        return 1
+    store.prepare()
+    store.apply_layout()
+    print("Sheet layout refreshed:", store.url())
+    return 0
+
+
+def cmd_registry_suggest(args) -> int:
+    from integrations.migration import seed_suggestion_updates
+    settings, store = _sheet_store()
+    if store is None:
+        return 1
+    ws = store.ws["Company Registry"]
+    updates = seed_suggestion_updates(store._retry_call(ws.get_all_values))
+    print(f"{len(updates)} companies get a suggested classification from the bundled seed (it does NOT count until you confirm it).")
+    if args.apply:
+        for r, c, v in updates:
+            from gspread.utils import rowcol_to_a1
+            store._retry_call(ws.update, range_name=rowcol_to_a1(r, c), values=[[v]], value_input_option="RAW")
+        print("Written. In the sheet set Verification Status = Verified on the rows you agree with.")
+    else:
+        print("Preview only. Add --apply to write the suggestions.")
     return 0
 
 
@@ -180,7 +277,13 @@ def cmd_show_config(args) -> int:
     for p in settings.ai_problems():
         print("  PROBLEM:", p)
     print("Apify settings in effect (token values are never printed):")
-    print(f"  Apify tokens configured = {len(settings.apify_token_list)}")
+    from config.settings import apify_report, explicit_keys
+    for line in apify_report(settings, explicit_keys()):
+        print(line)
+    print("Eligibility settings in effect:")
+    print(f"  max experience {settings.maximum_experience_years:g} yrs | min CTC {settings.minimum_ctc_lpa:g} LPA | min stipend "
+          f"Rs {settings.minimum_internship_stipend_inr_monthly:,.0f}/month | startup >= {settings.startup_min_age_years:g} yrs and "
+          f">= {settings.startup_min_employees} employees | seed mode {settings.company_seed_mode}")
     return 0
 
 
@@ -280,7 +383,7 @@ def cmd_registry_queue(args) -> int:
         print("Nothing waiting: every company behind a relevant job is verified.")
     for i, e in enumerate(rows, 1):
         print(f"{i:>2}. {e['company']:<40} {e['relevant_jobs']:>3} relevant job(s)   needs: {', '.join(e['missing'])}")
-    print("\nFill these in the 'Company Registry' tab (Classification, Founded Year, Employee Count, Evidence URL).")
+    print("\nFill these in the 'Company Registry' tab (Classification, Founding Year, Employee Count, Evidence URL, then Verification Status = Verified).")
     return 0
 
 
@@ -299,11 +402,21 @@ def main(argv: list[str] | None = None) -> int:
     q = sub.add_parser("registry-queue")
     q.add_argument("--limit", type=int, default=25)
     sub.add_parser("show-config")
+    m = sub.add_parser("migrate-sheet")
+    m.add_argument("--apply", action="store_true")
+    m.add_argument("--confirm", default="")
+    m.add_argument("--backup-dir", default="")
+    m.add_argument("--restore-registry", default="", metavar="BACKUP_FOLDER")
+    m.add_argument("--accept-empty-registry", action="store_true")
+    sub.add_parser("setup-sheet")
+    g = sub.add_parser("registry-suggest")
+    g.add_argument("--apply", action="store_true")
     r = sub.add_parser("run")
     r.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     return {"demo": cmd_demo, "check": cmd_check, "validate-targets": cmd_validate_targets, "run": cmd_run,
-            "check-ai": cmd_check_ai, "notify-failure": cmd_notify_failure, "discover-boards": cmd_discover_boards, "registry-queue": cmd_registry_queue, "show-config": cmd_show_config}[args.cmd](args)
+            "check-ai": cmd_check_ai, "notify-failure": cmd_notify_failure, "discover-boards": cmd_discover_boards, "registry-queue": cmd_registry_queue, "show-config": cmd_show_config,
+            "migrate-sheet": cmd_migrate_sheet, "setup-sheet": cmd_setup_sheet, "registry-suggest": cmd_registry_suggest}[args.cmd](args)
 
 
 if __name__ == "__main__":

@@ -27,6 +27,22 @@ class ConnectorResult:
     note: str = ""
     seconds: float = 0.0
     dropped_prefilter: int = 0    # non-India jobs dropped inside the connector (counted for the statistics)
+    source_stats: dict[str, dict] = field(default_factory=dict)   # per sub-source (e.g. "jobspy:linkedin", "ats:workday", "apify:naukri")
+
+    def stat(self, key: str) -> dict:
+        """The mutable statistics record of one sub-source (created on first use)."""
+        return self.source_stats.setdefault(key, {"jobs": 0, "requests": 0, "errors": 0, "seconds": 0.0, "status": "ok",
+                                                  "summary": "", "blocked": False})
+
+    def finish_stats(self) -> None:
+        """Derive each sub-source's status: ok | partial (some jobs and some errors) | failed | skipped (circuit open / not run)."""
+        for st in self.source_stats.values():
+            if st["status"] == "skipped" and not st["jobs"] and not st["errors"]:
+                continue
+            if st.get("blocked"):
+                st["status"] = "partial" if st["jobs"] else "blocked"
+            else:
+                st["status"] = "ok" if not st["errors"] else ("partial" if st["jobs"] else "failed")
 
 
 class Connector(ABC):

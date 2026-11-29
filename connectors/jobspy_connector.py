@@ -12,8 +12,11 @@ import time
 from datetime import date
 
 from config.profile import SEARCH_QUERIES
+import random
+
 from connectors.base import Connector, ConnectorResult
 from core.models import Job
+from core.reliability import CircuitBreaker, looks_blocked
 
 log = logging.getLogger("jobspy")
 
@@ -113,13 +116,21 @@ class JobSpyConnector(Connector):
         queries = select_queries(s.jobspy_max_queries_per_run)
         log.info("JobSpy: %d sites x %d queries", len(sites), len(queries))
         proxies = s.jobspy_proxies or None
-        site_failures: dict[str, int] = {}
+        # One circuit breaker per job site. A "blocked / HTTP 429" answer opens it IMMEDIATELY and the site is not asked again in
+        # this run (no retry storm, no proxy rotation); any other failure opens it after three in a row. Other sites are unaffected.
+        breaker = CircuitBreaker(threshold=3)
+        rng = random.Random()
         for term, kind in queries:
             for site in sites:
                 if time.monotonic() > deadline:
                     result.errors.append("jobspy: time budget reached")
                     return
-                if site_failures.get(site, 0) >= 3:      # site is blocking us: stop hammering it today
+                key = f"jobspy:{site}"
+                st = result.stat(key)
+                if breaker.is_open(site):
+                    if "not asked again" not in st["summary"]:
+                        st["summary"] = (st["summary"] + " | " if st["summary"] else "") + f"not asked again this run ({breaker.reason(site)})"
+                    st["skipped_queries"] = st.get("skipped_queries", 0) + 1
                     continue
                 kwargs = dict(site_name=[site], search_term=term, location="India", results_wanted=s.jobspy_results_per_query,
                               hours_old=s.jobspy_hours_old, country_indeed="india", description_format="markdown",
@@ -132,20 +143,39 @@ class JobSpyConnector(Connector):
                     kwargs["fetch_description"] = s.jobspy_linkedin_fetch_description
                 if kind == "internship" and site in ("naukri", "indeed", "linkedin"):
                     kwargs["job_type"] = "internship"
+                t0 = time.monotonic()
                 try:
                     df = scrape_jobs(**{k: v for k, v in kwargs.items() if v is not None})
                 except Exception as exc:  # noqa: BLE001
-                    site_failures[site] = site_failures.get(site, 0) + 1
-                    result.errors.append(f"{site} '{term}': {type(exc).__name__}: {str(exc)[:160]}")
+                    msg = f"{type(exc).__name__}: {str(exc)[:160]}"
+                    self._failed(result, st, breaker, site, term, msg)
                     continue
                 result.requests += 1
+                st["requests"] += 1
                 errs = getattr(df, "attrs", {}).get("errors", {})
                 if errs:
-                    site_failures[site] = site_failures.get(site, 0) + 1
-                    result.errors.append(f"{site} '{term}': {str(errs)[:200]}")
+                    self._failed(result, st, breaker, site, term, str(errs)[:200])
+                else:
+                    breaker.success(site)
                 for row in df.to_dict("records"):
                     result.raw_count += 1
                     job = row_to_job(row, str(row.get("site") or site), kind)
                     if job:
                         result.jobs.append(job)
-                time.sleep(max(self.settings.request_delay_seconds, 1.0))
+                        st["jobs"] += 1
+                st["seconds"] = round(st["seconds"] + time.monotonic() - t0, 1)
+                # polite pacing between calls: the configured delay plus random jitter (LinkedIn: at least 3 s)
+                base = max(self.settings.request_delay_seconds, 3.0 if site == "linkedin" else 1.0)
+                time.sleep(base * (1 + rng.uniform(0.0, 0.5)))
+        result.finish_stats()
+
+    @staticmethod
+    def _failed(result: ConnectorResult, st: dict, breaker: CircuitBreaker, site: str, term: str, msg: str) -> None:
+        result.errors.append(f"{site} '{term}': {msg}")
+        st["errors"] += 1
+        st["summary"] = (st["summary"] + "; " if st["summary"] else "") + f"'{term}': {msg}"[:160]
+        if looks_blocked(msg):
+            breaker.block(site, "the site answered 429/blocked")
+            st["blocked"] = True
+        else:
+            breaker.failure(site, msg)

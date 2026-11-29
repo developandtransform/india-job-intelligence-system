@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Protocol
 
 from core.models import MANUAL_COLUMNS, MASTER_COLUMNS, Job
-from core.textutil import norm_company
+from core.textutil import company_keys, norm_company
 from integrations import sheet_schema as S
 
 
@@ -16,7 +16,9 @@ class Store(Protocol):
     def save_master(self, jobs: list[Job]) -> dict: ...
     def write_views(self, views: dict[str, list[list[str]]]) -> None: ...
     def load_registry_rows(self) -> list[dict[str, str]]: ...
-    def add_registry_names(self, names: list[str], today: str) -> int: ...
+    def add_registry_names(self, names: list[str], today: str, info: dict | None = None) -> int: ...
+    def next_run_number(self) -> int: ...
+    def append_run_history(self, rows: list[list[str]]) -> None: ...
     def validate_structure(self, check_ai_cache: bool = False) -> list[str]: ...
     def load_recent_stats(self, limit: int = 600) -> list[list[str]]: ...
     def load_recent_alerts(self, limit: int = 400) -> list[list[str]]: ...
@@ -38,6 +40,8 @@ class MemoryStore:
         self.logs: list[list[str]] = []
         self.registry: list[dict[str, str]] = registry_rows or []
         self.ai_cache: list[list[str]] = []
+        self.run_history: list[list[str]] = []
+        self._run_no = 0
         self.writes = 0
 
     def prepare(self) -> None:
@@ -66,15 +70,25 @@ class MemoryStore:
     def load_registry_rows(self) -> list[dict[str, str]]:
         return [dict(r) for r in self.registry]
 
-    def add_registry_names(self, names: list[str], today: str) -> int:
-        have = {norm_company(r.get("Company", "")) for r in self.registry}
+    def add_registry_names(self, names: list[str], today: str, info: dict | None = None) -> int:
+        have = {k for r in self.registry for k in company_keys(r.get("Company Name") or r.get("Company", ""))}
         n = 0
         for name in names:
-            if norm_company(name) not in have:
-                self.registry.append({"Company": name, "Classification": "", "Last Updated": today})
-                have.add(norm_company(name))
+            keys = company_keys(name)
+            if keys and not any(k in have for k in keys):
+                extra = (info or {}).get(keys[0], {})
+                self.registry.append({"Company": name, "Company Name": name, "Normalised Company Name": keys[0], "Classification": "", "Last Updated": today,
+                                      "Verification Status": "Unverified", "Suggested Classification": extra.get("suggested", "")})
+                have.update(keys)
                 n += 1
         return n
+
+    def next_run_number(self) -> int:
+        self._run_no += 1
+        return self._run_no
+
+    def append_run_history(self, rows: list[list[str]]) -> None:
+        self.run_history.extend([list(r) for r in rows])
 
     def validate_structure(self, check_ai_cache: bool = False) -> list[str]:
         return list(getattr(self, "structure_problems", []))
@@ -109,25 +123,20 @@ class MemoryStore:
 
     # ---- convenience for the demo command
     def export_csv(self, folder: Path) -> list[Path]:
+        """Offline demo output: the same FOUR tabs as the real workbook (Jobs, Company Registry, Run History) as CSV files."""
         folder.mkdir(parents=True, exist_ok=True)
         written = []
-        p = folder / "All Jobs.csv"
-        with p.open("w", newline="", encoding="utf-8") as f:
-            w = csv.writer(f)
-            w.writerow(MASTER_COLUMNS)
-            for rec in self.master.values():
-                w.writerow([rec.get(c, "") for c in MASTER_COLUMNS])
-        written.append(p)
-        for tab, rows in self.views.items():
-            p = folder / f"{tab}.csv"
-            with p.open("w", newline="", encoding="utf-8") as f:
-                csv.writer(f).writerows(rows)
-            written.append(p)
-        for name, headers, rows in (("Source Statistics", S.STATS_HEADERS, self.stats), ("System Logs", S.LOG_HEADERS, self.logs)):
+
+        def dump(name: str, headers: list[str], rows: list[list[str]]) -> None:
             p = folder / f"{name}.csv"
             with p.open("w", newline="", encoding="utf-8") as f:
                 w = csv.writer(f)
                 w.writerow(headers)
                 w.writerows(rows)
             written.append(p)
+
+        dump("Jobs", S.JOBS_HEADERS, [[rec.get(c, "") for c in S.JOBS_COLUMNS] for rec in self.master.values()])
+        dump("Company Registry", S.NEW_REGISTRY_HEADERS, [[r.get(h, r.get({"Company Name": "Company"}.get(h, h), "")) for h in S.NEW_REGISTRY_HEADERS]
+                                                          for r in self.registry])
+        dump("Run History", S.RUN_HEADERS, self.run_history)
         return written

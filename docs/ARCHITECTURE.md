@@ -15,10 +15,11 @@ flowchart LR
   CP --> N
   AP --> N
   N --> M[lifecycle.merge_into_master<br/>dedupe + history]
-  SH[(Google Sheets<br/>All Jobs = master)] --> M
+  SH[(Google Sheets<br/>Jobs = master)] --> M
   M --> E[eligibility.evaluate_job<br/>experience, salary, company, scoring]
   E --> SH
-  E --> V[generated view tabs]
+  E --> RH[Run History]
+  SH --> V[Dashboard formulas + filter views]
   E --> D[daily digest] --> G[Gmail SMTP]
 ```
 
@@ -38,10 +39,13 @@ flowchart LR
 
 1. **Two-phase evaluation.** Extraction (numbers from text) is separate from the decision (thresholds). The numbers are stored in the sheet, so changing `MINIMUM_CTC_LPA` re-classifies existing rows on the next run without re-reading descriptions.
 2. **Google Sheets is the only database.** No other DB is used. The `Store` interface exists so the pipeline can be tested without Google.
-3. **Your edits are safe.** *Application Status* and *Notes* exist only in the `All Jobs` tab and are never written for an existing row. Before every write the program re-reads the Internal Job ID column and aborts without writing if rows were sorted, inserted or deleted meanwhile. View tabs are regenerated each run (read-only by convention).
+3. **Your edits are safe.** *Application Status*, *Applied Date*, *Follow-up Date* and *Personal Notes* exist only in the `Jobs` tab (the single master) and are never written for an existing row. Before every write the program re-reads the Job ID column and aborts without writing if rows were sorted, inserted or deleted meanwhile. There are no generated view tabs: categories are a column, and views are Google Sheets filter views (live, cannot go stale).
 4. **History is permanent.** Jobs are never deleted. A job is `Closed` only if the board it came from was fetched completely and it was absent for `CLOSE_AFTER_MISSED_RUNS` runs; otherwise it can only become `Possibly Closed` after `STALE_AFTER_DAYS`. A failed source cannot close anything.
 5. **Fail safe.** Each connector, each board and each record is isolated. Email failure does not fail the run; sheet failure does (so you notice).
 6. **A score never overrides a rule.** Category precedence is in `FILTERING_LOGIC.md`.
+7. **One definition of every category** (`processing/categories.py`) is imported by the eligibility engine, the sheet, its filter views, the Dashboard and the e-mail, so a label cannot drift between them.
+8. **Polite scraping** (`core/reliability.py`, `core/http.py`): host spacing with jitter, bounded back-off, Retry-After, a per-host 429 cool-down and a per-site circuit breaker. A blocked source is left alone for the rest of the run; nothing evades a block (no proxies, logins or spoofing).
+9. **Sheet layout** (`integrations/sheet_schema.py`, `google_sheets.py`, `dashboard.py`, `filter_views.py`, `migration.py`): Dashboard / Jobs / Company Registry / Run History (+ hidden AI Cache). The 16-tab legacy layout is only ever READ, by the migration.
 7. **Cost control.** Apify needs four independent opt-ins and a dollar budget (see `CONFIGURATION.md`).
 
 

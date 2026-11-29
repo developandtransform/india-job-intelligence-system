@@ -82,12 +82,15 @@ FIELD_MAP: list[tuple[str, str, str]] = [
     ("last_reported_hash", "Last Reported Hash", "str"),
     ("last_reported_date", "Last Reported Date", "str"),
     ("raw", "Raw Data", "json"),
+    ("applied_date", "Applied Date", "str"),               # USER OWNED - never overwritten
+    ("followup_date", "Follow-up Date", "str"),            # USER OWNED - never overwritten
+    ("verify_tags", "Verification Tags", "str"),           # which facts still need checking: Experience | Salary | Company | Location
 ]
 
 COL = {attr: header for attr, header, _ in FIELD_MAP}
 MASTER_COLUMNS = [header for _, header, _ in FIELD_MAP]
-MANUAL_COLUMNS = ["Application Status", "Notes"]
-MANUAL_ATTRS = ["application_status", "notes"]
+MANUAL_COLUMNS = ["Application Status", "Notes", "Applied Date", "Follow-up Date"]
+MANUAL_ATTRS = ["application_status", "notes", "applied_date", "followup_date"]
 
 # Truncation so the sheet stays below Google's per-cell (50,000 chars) and payload limits.
 MAX_DESC_CHARS = 3000
@@ -96,11 +99,7 @@ MAX_CELL_CHARS = 45000
 
 APPLICATION_STATUSES = ["New", "Saved", "Applied", "Interview", "Rejected", "Offer", "Closed"]
 
-CATEGORIES = [
-    "Strong Matches", "Possible Matches", "Paid Internships", "Salary Undisclosed",
-    "Salary Verification Required", "Company Verification Required",
-    "Experience Verification Required", "Location Verification Required", "Excluded",
-]
+from processing.categories import ALL_CATEGORIES as CATEGORIES  # noqa: E402  (single definition, see processing/categories.py)
 
 
 @dataclass
@@ -108,6 +107,9 @@ class Job:
     # ---- persisted (see FIELD_MAP) ----
     application_status: str = "New"
     notes: str = ""
+    applied_date: str = ""
+    followup_date: str = ""
+    verify_tags: str = ""
     title: str = ""
     company: str = ""
     category: str = ""

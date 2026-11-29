@@ -23,7 +23,7 @@ from pathlib import Path
 import yaml
 
 from config.profile import STARTUP_LANGUAGE
-from core.textutil import fmt_num, norm_company
+from core.textutil import company_keys, fmt_num, norm_company
 
 log = logging.getLogger("company")
 
@@ -54,6 +54,7 @@ class CompanyRecord:
     verification_status: str = "Unverified"   # Verified (evidence URL + date recorded) | Unverified | User-provided (no evidence)
     evidence_url: str = ""
     verified_date: str = ""
+    suggested: str = ""        # a classification that was SUGGESTED (bundled seed) but never confirmed - does not decide eligibility
 
 
 @dataclass
@@ -67,6 +68,8 @@ class CompanyResult:
     employees_text: str = ""
     reason: str = ""
     unverified: bool = False      # classification relies on data with no recorded evidence
+    unknown: bool = False         # the company is not (usefully) in the registry: the caller may queue it for verification
+    suggestion: str = ""          # unconfirmed classification worth showing next to the registry row
 
 
 # ---------------------------------------------------------------- parsing
@@ -119,18 +122,33 @@ def age_bounds(founded: str | int | None, today: date) -> tuple[float, float] | 
 
 
 # --------------------------------------------------------------- registry
+# Registry sheet headers. The NEW names are canonical; the older ones are still accepted when reading.
+REGISTRY_ALIASES = {"Company": "Company Name", "Founded Year": "Founding Year", "Evidence / Source URL": "Evidence URL"}
+
+
+def canonical_registry_row(row: dict[str, str]) -> dict[str, str]:
+    """A registry row with the canonical header names (old names are translated, nothing is dropped)."""
+    out = dict(row)
+    for old, new in REGISTRY_ALIASES.items():
+        if old in out and not out.get(new):
+            out[new] = out[old]
+    return out
+
+
 class CompanyRegistry:
-    """Lookup of known companies. Sheet rows (user) override the bundled seed."""
+    """Lookup of known companies. Sheet rows (user) override the bundled seed. Names are matched on every key from
+    ``company_keys`` so spelling/spacing/legal-suffix variants of one employer resolve to one record."""
 
     def __init__(self) -> None:
         self._by_key: dict[str, CompanyRecord] = {}
         self.pending: dict[str, str] = {}   # normalised key -> display name (companies to add to the sheet)
+        self.pending_info: dict[str, dict[str, str]] = {}   # normalised key -> {"suggested": ..., "employees": ..., "founded": ...}
 
     def add(self, rec: CompanyRecord, aliases: list[str] | None = None, override: bool = True) -> None:
         for n in [rec.name, *(aliases or [])]:
-            key = norm_company(n)
-            if key and (override or key not in self._by_key):
-                self._by_key[key] = rec
+            for key in company_keys(n):
+                if key and (override or key not in self._by_key):
+                    self._by_key[key] = rec
 
     def load_seed(self, path: Path = SEED_PATH) -> int:
         try:
@@ -151,30 +169,54 @@ class CompanyRegistry:
 
     def load_sheet_rows(self, rows: list[dict[str, str]]) -> int:
         n = 0
-        for r in rows:
-            name = (r.get("Company") or "").strip()
+        for raw in rows:
+            r = canonical_registry_row(raw)
+            name = (r.get("Company Name") or "").strip()
             if not name:
                 continue
             cls = (r.get("Classification") or "").strip()
-            url = (r.get("Evidence / Source URL") or "").strip()
-            rec = CompanyRecord(name, cls, str(r.get("Founded Year") or "").strip(), str(r.get("Employee Count") or "").strip(),
-                                url or "Company Registry tab (entered by you, no evidence URL)", "User",
-                                "Verified" if url else "User-provided (no evidence)", url,
-                                (r.get("Last Updated") or "").strip())
+            status = (r.get("Verification Status") or "").strip()
+            suggested = (r.get("Suggested Classification") or "").strip()
+            by = (r.get("Verified By") or "").strip()
+            if not cls and suggested and status.lower() == "verified" and suggested in CLASSIFICATIONS:
+                cls, by = suggested, by or "User (confirmed suggestion)"     # you confirmed it: from now on it counts
+            url = (r.get("Evidence URL") or "").strip()
+            note = "Company Registry tab (entered by you, no evidence URL)"
+            rec = CompanyRecord(name, cls, str(r.get("Founding Year") or "").strip(), str(r.get("Employee Count") or "").strip(),
+                                url or note, "User", "Verified" if url else "User-provided (no evidence)", url,
+                                (r.get("Last Updated") or "").strip(), suggested)
+            if by:
+                rec.verified_by = by if by.lower() != "user" else "User"
             if cls or rec.founded or rec.employees:
                 self.add(rec, override=True)
                 n += 1
             else:
-                self._by_key.setdefault(norm_company(name), rec)   # known to the sheet already, still pending
+                for key in company_keys(name):          # known to the sheet already, still pending
+                    self._by_key.setdefault(key, rec)
         return n
 
     def lookup(self, name: str) -> CompanyRecord | None:
-        return self._by_key.get(norm_company(name))
+        for key in company_keys(name):
+            rec = self._by_key.get(key)
+            if rec is not None:
+                return rec
+        return None
 
-    def note_unknown(self, name: str) -> None:
-        key = norm_company(name)
-        if key and key not in self._by_key:
-            self.pending.setdefault(key, name.strip())
+    def note_unknown(self, name: str, suggestion: str = "", employees: str = "", founded: str = "") -> None:
+        """Queue a company for the registry sheet. A name the SHEET already lists is never queued twice; a name known only
+        from the unverified seed is queued (with the seed's classification as a suggestion) so that you can confirm it once."""
+        keys = company_keys(name)
+        if not keys:
+            return
+        rec = self._by_key.get(keys[0]) or (self._by_key.get(keys[1]) if len(keys) > 1 else None)
+        if rec is not None and rec.verified_by != "Seed":
+            return
+        key = keys[0]
+        self.pending.setdefault(key, name.strip())
+        info = self.pending_info.setdefault(key, {})
+        for k, v in (("suggested", suggestion), ("employees", employees), ("founded", founded)):
+            if v and not info.get(k):
+                info[k] = v
 
 
 def name_hint(name: str) -> str:
@@ -230,10 +272,11 @@ def evaluate_company(name: str, description: str, hints: dict, registry: Company
         e = rec.employees or employees
         unverified_seed = rec.verified_by == "Seed" and rec.verification_status != "Verified"
         if unverified_seed and seed_mode == "strict":
-            registry.note_unknown(name)
             return CompanyResult(VERIFY, rec.classification + " (unverified seed)", "Verification required",
                                  "Unverified bundled seed (COMPANY_SEED_MODE=strict)", f, "", e,
-                                 "classification exists only in the unverified bundled seed - confirm it in the Company Registry tab")
+                                 "classification exists only in the unverified bundled seed - confirm it in the Company Registry tab "
+                                 "(set Verification Status = Verified next to the suggested classification)",
+                                 unknown=True, suggestion=rec.classification)
         if rec.classification in NON_STARTUP:
             return CompanyResult(ELIGIBLE, rec.classification, "Not a startup (unverified)" if unverified_seed else "Not a startup",
                                  rec.evidence or rec.verified_by, f, "", e,
@@ -255,13 +298,11 @@ def evaluate_company(name: str, description: str, hints: dict, registry: Company
         if status == EXCLUDED and startup_language(description):
             return CompanyResult(EXCLUDED, "Startup (self-described)", ss, "Source-provided data + startup wording in description",
                                  founded, age_text, employees, reason)
-        registry.note_unknown(name)
         return CompanyResult(VERIFY, guess + " (guess)" if guess else "", "Verification required",
                              "Source-provided company data (incomplete)", founded, age_text, employees,
-                             "fails/does not prove startup thresholds and startup status is unclear: " + reason)
+                             "fails/does not prove startup thresholds and startup status is unclear: " + reason, unknown=True)
 
     # 3) nothing known
-    registry.note_unknown(name)
     cls = "Startup (self-described)" if startup_language(description) else (guess + " (guess)" if guess else "")
     return CompanyResult(VERIFY, cls, "Verification required", "No evidence", "", "", "",
-                         "company classification, age and headcount unknown - add it to the Company Registry tab")
+                         "company classification, age and headcount unknown - add it to the Company Registry tab", unknown=True)

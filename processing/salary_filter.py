@@ -318,7 +318,7 @@ def _range_verdict(lo: float | None, hi: float | None, threshold: float, unit: s
     return VERIFY, f"range {fmt_num(bottom)}-{fmt_num(top)} {unit} crosses the {fmt_num(threshold)} {unit} threshold"
 
 
-def evaluate_fulltime(comp: Compensation, min_lpa: float) -> CompResult:
+def evaluate_fulltime(comp: Compensation, min_lpa: float, monthly_margin: float = 1.5) -> CompResult:
     r = CompResult(disclosure=comp.disclosure)
     if comp.disclosure == UNPAID:
         r.status, r.reason = EXCLUDED, "role is stated as unpaid"
@@ -343,6 +343,13 @@ def evaluate_fulltime(comp: Compensation, min_lpa: float) -> CompResult:
         r.status = VERIFY
         shown = display_range(None if lo is None else round(lo / 100_000, 2), None if hi is None else round(hi / 100_000, 2))
         r.reason = f"quoted per {comp.period} (about {shown} LPA if annualised); CTC is not confirmed"
+        top = hi if hi is not None else lo
+        # Clearly too low: even if non-cash components (PF, bonus, insurance) lifted the CTC by ``monthly_margin`` x, the
+        # best case is still under the threshold. Anything closer than that stays "verify" - it is never assumed to pass.
+        if top is not None and top * max(1.0, monthly_margin) < min_lpa * 100_000:
+            r.status = EXCLUDED
+            r.reason = (f"quoted per {comp.period} (about {shown} LPA if annualised) - below the {fmt_num(min_lpa)} LPA minimum "
+                        f"even allowing {monthly_margin:g}x for non-cash components")
         r.ctc_min_lpa = r.ctc_max_lpa = None
         return r
     r.status, r.reason = _range_verdict(r.ctc_min_lpa, r.ctc_max_lpa, min_lpa, "LPA")

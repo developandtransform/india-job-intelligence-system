@@ -10,7 +10,7 @@ Facts worth knowing
 - GitHub scheduled runs can start several minutes late and are paused after 60 days of repository inactivity on public repos.
 - The workflow has `permissions: contents: read`, never commits, never uploads artifacts, and removes `.env` at the end (`if: always()`).
 - Secrets from forks are not exposed. Keep the repository private; the daily digest links to your sheet.
-- JobSpy sources (LinkedIn, Indeed) may block GitHub's cloud IP addresses. The run continues with the other sources and records the failure in *Source Statistics*. This has **not** been observed here (untested); proxies via `JOBSPY_PROXIES` are the usual remedy.
+- JobSpy sources (LinkedIn, Indeed) may block GitHub's cloud IP addresses. The run continues with the other sources and records the failure in *Run History*. This has **not** been observed here (untested); proxies via `JOBSPY_PROXIES` are the usual remedy.
 - `tests.yml` runs `pytest` on every push. No workflow has been executed on GitHub by the author of this code; **no passing badge is claimed**.
 
 
@@ -22,9 +22,9 @@ Facts worth knowing
 - **Timeout**: 45 minutes.
 - **If the run fails**: GitHub e-mails the repository owner, and a step also runs `python main.py notify-failure`, which sends one short
   e-mail through your Gmail settings with a link to the log (if Gmail is configured).
-- **Alerts for a quiet problem**: after each successful run, `Source Statistics` history is checked. You get **one** alert e-mail
+- **Alerts for a quiet problem**: after each successful run, `Run History` connector records are checked. You get **one** alert e-mail
   (separate from the digest) when a source returns no jobs 3 runs in a row, fails, errors, drops suddenly in volume, or all AI providers
-  fail. The same issue is not mailed again for 3 days; every alert is recorded in `System Logs` (component `alert`).
+  fail. The same issue is not mailed again for 3 days; every alert is recorded in `Run History` (record type `Alert`).
 - **Dry run** (default for manual runs): Actions tab > Daily job run > Run workflow > `mode` = `dry-run`. Reads the Sheet and fetches free sources; creates/changes **nothing** in the Sheet
   (no tabs, headers, jobs, AI cache or logs), sends **no** e-mail, runs **no** Apify actor and makes **no** AI request (unless `DRY_RUN_ALLOW_AI=true` is in your env file). Missing tabs/headers are reported and the run stops.
 - **Secrets**: only `APP_ENV_FILE`; written to `.env` in the runner, secret-looking values masked, `.env` removed in an `always()` step.

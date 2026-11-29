@@ -6,9 +6,9 @@
 | `Permission denied. Share the spreadsheet with ...@...iam.gserviceaccount.com` | Open the sheet > Share > add that e-mail as **Editor** |
 | `Google Sheets API is not enabled` | Cloud console > APIs & Services > Library > enable *Google Sheets API* for the project that owns the service account |
 | HTTP 429 / quota | The program retries with back-off; if it still fails, run again later |
-| `Rows in 'All Jobs' were re-ordered ... nothing was written` | You sorted/filtered-and-edited the sheet during the run. Re-run. Tip: use a filter view, not a sort, on `All Jobs` |
+| `Rows in 'Jobs' were re-ordered ... nothing was written` | You sorted/filtered-and-edited the sheet during the run. Re-run. Tip: use a filter view, not a sort, on `Jobs` |
 | Gmail "rejected the login" | Use an App Password (needs 2-Step Verification), not your normal password |
-| A source shows `failed` in Source Statistics | Blocking, changed endpoint or no internet. Other sources continue. Check *System Logs* |
+| A source shows `Failed` / `Blocked` in Run History | Blocking (HTTP 429), changed endpoint or no internet. Other sources continue; a blocked source is not asked again in the same run. Details: the *Error Summary* column and the GitHub Actions log |
 | LinkedIn/Indeed return nothing on GitHub | Cloud IPs are often blocked; try `JOBSPY_SITES=naukri` or add proxies |
 | Too many "Company Verification Required" | Fill the *Company Registry* tab (Classification, and Founded Year + Employee Count for startups) |
 | Sheet is growing too big | Keep `STORE_OUT_OF_SCOPE_JOBS=false`; Google Sheets allows 10 million cells total |
@@ -42,10 +42,10 @@ Start with `python main.py show-config` then `python main.py check-ai`.
 | What you see | Meaning | Fix |
 |---|---|---|
 | E-mail "Job system alert: ... no jobs in 3 runs in a row" | A source returned nothing 3 times (blocked, changed layout, or a bad board id) | `python main.py validate-targets`; remove/fix the board. Not mailed again for 3 days |
-| "only N jobs today, usually about M (sudden drop)" | Volume fell below 30% of the recent median | Check the source in `Source Statistics`; often a temporary block |
+| "only N jobs today, usually about M (sudden drop)" | Volume fell below 30% of the recent median | Check the source in `Run History`; often a temporary block |
 | "every AI provider failed today" | All providers errored; rules still ran | `python main.py check-ai` |
 | E-mail "Job system: daily run FAILED" | The workflow stopped before finishing | Open the link in the mail, read the red step, see this file |
-| Change history | `System Logs`, component `change`: salary / experience / location / category / status changes of existing jobs | Informational |
+| Change history | The GitHub Actions log (lines `change:`) | Informational |
 | Which companies should I verify first? | `python main.py registry-queue` lists them by number of relevant jobs | Fill the `Company Registry` tab |
 
 ## Final safety patch
@@ -66,3 +66,14 @@ Start with `python main.py show-config` then `python main.py check-ai`.
 | Apify says "stopped after an error (no retry of paid runs)" | A timeout/server error made it unclear whether a run started; the maximum possible cost was counted and nothing was retried. Look at your Apify console for a run. |
 | Several tokens but credit runs out as if there were one | Tokens of the same Apify account share its credit. |
 | `show-config` prints `Apify tokens configured = 0` | `APIFY_TOKENS` and `APIFY_TOKEN` are both empty in the `.env` that was loaded. |
+
+## Added with the four-tab release
+| Symptom | Cause / fix |
+|---|---|
+| "This workbook still has the old 16-tab layout ... run the migration" | Expected until you migrate. `python main.py migrate-sheet` (preview), then `--apply --confirm MIGRATE` ([MIGRATION.md](MIGRATION.md)). Nothing was changed. |
+| LinkedIn through JobSpy shows `Blocked` (HTTP 429) | LinkedIn rate-limits shared cloud addresses. The run asks LinkedIn once, then leaves it alone for the rest of that run; Indeed/Naukri/Google continue. Do not add proxies to evade it. Options: lower `JOBSPY_MAX_QUERIES_PER_RUN`, keep `JOBSPY_LINKEDIN_FETCH_DESCRIPTION=false`, or rely on the Apify LinkedIn actor. |
+| A Workday board (e.g. NVIDIA) shows HTTP 429 | The host is paced (2.5 s + jitter), the search request is retried at most twice honouring Retry-After, then the host is cooled down for the run. Remaining boards on that host are skipped and reported once. Unrelated to the Apify Workday actor (off). |
+| A result count is not what I set (e.g. Naukri 100) | Run `python main.py show-config`: every Apify value is marked `[set in .env / secret]` or `[DEFAULT - not set]`. Update the same values in the `APP_ENV_FILE` secret. |
+| Gemini HTTP 503 | Transient provider outage. The provider is paused after two failures, Groq continues, and Gemini is probed once after 5 minutes (twice as long each further outage). A bad key stays off for the run. |
+| Dashboard shows `0` / `-` | No finished run is in Run History yet, or the Jobs tab is empty. Run `python main.py setup-sheet` once if the Dashboard is missing. |
+| A filter view is missing | `python main.py setup-sheet` recreates all 11 (replacing, never duplicating). |

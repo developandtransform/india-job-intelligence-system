@@ -61,10 +61,23 @@ Apify runs only when ALL are true: not a dry run, `APIFY_ENABLED=true`, a token 
 
 **Failover.** If starting an Actor is refused with **401, 403 or 429**, no run was created, so the next token is tried (at most once per token per start). Anything ambiguous never triggers another start: a timeout, a connection error, a 5xx answer or an unreadable answer might mean the run exists. In that case the connector records the **maximum possible cost** for that Actor (existing fail-closed rule), stops that Actor and does not retry. If polling or the dataset download fails after a successful start, the Actor is **not** started again (the connector tries to abort that run with the same token).
 
-**When all tokens fail.** If every token is refused (401/403/429) before any run exists, nothing was started and nothing is charged: the Actor is skipped, a message "no Apify token was accepted" appears in Source Statistics, and the rest of the pipeline continues. The monitoring alert for a failing source applies as usual.
+**When all tokens fail.** If every token is refused (401/403/429) before any run exists, nothing was started and nothing is charged: the Actor is skipped, a message "no Apify token was accepted" appears in Run History, and the rest of the pipeline continues. The monitoring alert for a failing source applies as usual.
 
 **Spending is not multiplied.** `APIFY_APPROVED_MAX_USD_PER_RUN`, `APIFY_MAX_USD_PER_ACTOR`, `APIFY_MAX_RESULTS_<ACTOR>` and the timeout are shared by all tokens; switching token never resets the spending tracker. Dry Run never starts an Actor, whatever the number of tokens.
 
 **Credits.** Tokens from the **same** Apify account share that account's monthly credits and usage allowance - extra tokens do **not** add credit. Rotation helps only when tokens belong to different accounts (each with its own allowance) or to survive a revoked token. Check the terms of each account you use.
 
 **Updating `APP_ENV_FILE`.** Edit your local `.env` (add the `APIFY_TOKENS=` line), copy the whole file, then GitHub > repository > *Settings > Secrets and variables > Actions > Secrets > APP_ENV_FILE > Update* and paste it. Nothing else changes; the workflow already rebuilds `.env` from that secret and masks the values.
+
+## Added with the four-tab release (all read by `config/settings.py`)
+| Variable | Default | Meaning |
+|---|---|---|
+| `REJECT_SENIOR_TITLES` | `true` | Director / VP / Head-of / GM / Chief titles with no stated experience are rejected; with a stated early-career figure they go to verification |
+| `MONTHLY_CTC_REJECT_MARGIN` | `1.5` | A full-time monthly figure is rejected only if annualised x this factor is still below `MINIMUM_CTC_LPA` |
+| `APIFY_MAX_RESULTS_<ACTOR>` | LinkedIn/Naukri/IIMJobs/Google Jobs **20**, Glassdoor 50, Workday 200 | Built-in defaults now equal the intended limits (they were 50 for all). `APIFY_MAX_USD_PER_ACTOR` default **0.25**, `APIFY_MAX_QUERIES_PER_ACTOR` default **1** |
+
+**Why Naukri returned 100 and LinkedIn 50.** The code enforced the configured limit exactly (`maxItems` is sent and surplus rows are discarded). The previous `.env.example` shipped `APIFY_MAX_RESULTS_NAUKRI=100` and `..._LINKEDIN=50`, so a `.env`/secret copied from it carried those numbers, which is exactly what the run reported. The template now carries 20, and `python main.py show-config` marks every Apify value `[set in .env / secret]` or `[DEFAULT - not set]`. Also check `APIFY_MAX_RESULTS_*` inside your `APP_ENV_FILE` secret: the secret, not the template, is what GitHub uses.
+
+The effective Apify settings are also logged at the start of every Apify run (`Apify effective settings: ...`, no tokens).
+
+**Checking the chain end to end:** GitHub secret `APP_ENV_FILE` -> workflow writes `.env` -> `load_settings()` -> `show-config` (the workflow already prints it) -> `ApifyConnector` (logs the same values) -> Actor input `maxItems` / `maxTotalChargeUsd` -> rows kept (never more than the limit) -> Run History `Source` row `apify:<actor>` (summary: limit, requested, received, cost).

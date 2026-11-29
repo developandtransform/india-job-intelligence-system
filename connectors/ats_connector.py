@@ -22,7 +22,7 @@ import yaml
 
 from config.settings import PROJECT_ROOT
 from connectors.base import Connector, ConnectorResult, run_with_deadline
-from core.http import HttpClient
+from core.http import HostCoolingDown, HttpClient
 from core.models import Job
 from core.textutil import html_to_text, to_iso_date
 from processing.geo_india import parse_location
@@ -373,7 +373,7 @@ class AtsConnector(Connector):
     def fetch_board(self, ats: str, ident: str, name: str, result: ConnectorResult, deadline: float) -> None:
         company = name or _pretty(ident.split("/")[0] if ats not in ("workday", "oracle") else urlparse(ident).netloc.split(".")[0])
         scope = f"{ats}:{ident}"
-        get = self.http.get_json
+        get = lambda url, **kw: self.http.get_json(url, cooldown=True, **kw)   # noqa: E731  (429 cool-down opt-in)
         jobs: list[Job] = []
         if ats == "greenhouse":
             if not name:
@@ -401,12 +401,12 @@ class AtsConnector(Connector):
             result.requests += 1
         elif ats == "personio":
             url = ident if ident.startswith("http") else f"https://{quote(ident)}.jobs.personio.de/xml"
-            resp = self.http.get(url)
+            resp = self.http.get(url, cooldown=True)
             resp.raise_for_status()
             jobs = parse_personio(resp.text, ident, company)
             result.requests += 1
         elif ats == "teamtailor":
-            resp = self.http.get(f"https://{quote(ident)}.teamtailor.com/jobs.rss")
+            resp = self.http.get(f"https://{quote(ident)}.teamtailor.com/jobs.rss", cooldown=True)
             resp.raise_for_status()
             jobs = parse_teamtailor(resp.text, ident, company)
             result.requests += 1
@@ -426,7 +426,7 @@ class AtsConnector(Connector):
         jobs: list[Job] = []
         offset, total = 0, None
         while total is None or offset < total:
-            data = self.http.get_json(f"https://api.smartrecruiters.com/v1/companies/{quote(ident)}/postings?limit=100&offset={offset}&country=in")
+            data = self.http.get_json(f"https://api.smartrecruiters.com/v1/companies/{quote(ident)}/postings?limit=100&offset={offset}&country=in", cooldown=True)
             result.requests += 1
             total = int(data.get("totalFound", 0))
             batch = parse_smartrecruiters_list(data, ident, company)
@@ -444,7 +444,7 @@ class AtsConnector(Connector):
             if not ref:
                 continue
             try:
-                j.description = parse_smartrecruiters_detail(self.http.get_json(ref))
+                j.description = parse_smartrecruiters_detail(self.http.get_json(ref, cooldown=True))
                 j.full_description = j.description
                 result.requests += 1
                 detail_budget -= 1
@@ -459,7 +459,7 @@ class AtsConnector(Connector):
         offset, total = 0, None
         while total is None or (offset < total and offset < WORKDAY_MAX_JOBS):
             body = {"appliedFacets": {}, "limit": WORKDAY_PAGE, "offset": offset, "searchText": "India"}
-            data = self.http.post_json(f"{base}/jobs", json=body, headers={"Content-Type": "application/json"})
+            data = self.http.post_json(f"{base}/jobs", json=body, headers={"Content-Type": "application/json"}, cooldown=True, idempotent=True)
             result.requests += 1
             if total is None:
                 total = int(data.get("total", 0))      # only the first page carries the total
@@ -479,7 +479,7 @@ class AtsConnector(Connector):
             if geo.is_india is False:
                 continue
             try:
-                desc, extra = parse_workday_detail(self.http.get_json(f"{base}{path}"))
+                desc, extra = parse_workday_detail(self.http.get_json(f"{base}{path}", cooldown=True))
                 j.description = j.full_description = desc
                 j.employment_type = extra["time_type"]
                 if extra["location"] and not j.location:
@@ -501,7 +501,7 @@ class AtsConnector(Connector):
         while (total is None or len(jobs) < min(total, ORACLE_MAX_JOBS)):
             url = (f"{origin}/hcmRestApi/resources/latest/recruitingCEJobRequisitions?onlyData=true&expand=requisitionList"
                    f"&finder=findReqs;siteNumber={quote(site)},limit={ORACLE_PAGE},offset={len(jobs)},sortBy=POSTING_DATES_DESC")
-            batch, t = parse_oracle(self.http.get_json(url), origin, site, ident, company)
+            batch, t = parse_oracle(self.http.get_json(url, cooldown=True), origin, site, ident, company)
             result.requests += 1
             if total is None:
                 total = t
@@ -513,7 +513,34 @@ class AtsConnector(Connector):
         return jobs
 
     def fetch(self, result: ConnectorResult, deadline: float) -> None:
-        def one(board: tuple[str, str, str]) -> None:
-            ats, ident, name = board
-            self.fetch_board(ats, ident, name, result, deadline)
-        run_with_deadline(self.boards, one, deadline, result.errors, "board")
+        """Every board is isolated: one failing (or rate-limited) board never stops the others. Per-platform statistics are kept
+        (``ats:greenhouse``, ``ats:workday`` ...). A host that answered 429 is cooled down by the HTTP client, so the remaining
+        boards on that host are skipped quickly (reported once) instead of being retried."""
+        skipped_hosts: dict[str, int] = {}
+        for ats, ident, name in self.boards:
+            st = result.stat(f"ats:{ats}")
+            if time.monotonic() > deadline:
+                result.errors.append("board: time budget reached, skipped remaining items")
+                st["errors"] += 1
+                break
+            before_jobs, before_req, t0 = len(result.jobs), result.requests, time.monotonic()
+            try:
+                self.fetch_board(ats, ident, name, result, deadline)
+            except HostCoolingDown as exc:
+                host = urlparse(ident if ident.startswith("http") else f"https://{ats}").netloc or ats
+                skipped_hosts[host] = skipped_hosts.get(host, 0) + 1
+                st["blocked"] = True
+                st["summary"] = st["summary"] or str(exc)[:160]
+                if skipped_hosts[host] == 1:
+                    result.errors.append(f"board ({ats!r}, {ident!r}): {exc}")
+                    st["errors"] += 1
+            except Exception as exc:  # noqa: BLE001
+                result.errors.append(f"board ({ats!r}, {ident!r}, {name!r}): {type(exc).__name__}: {str(exc)[:200]}")
+                st["errors"] += 1
+                st["summary"] = (st["summary"] + "; " if st["summary"] else "") + f"{ident}: {type(exc).__name__}: {str(exc)[:100]}"
+                if "429" in str(exc):
+                    st["blocked"] = True
+            st["jobs"] += len(result.jobs) - before_jobs
+            st["requests"] += result.requests - before_req
+            st["seconds"] = round(st["seconds"] + time.monotonic() - t0, 1)
+        result.finish_stats()

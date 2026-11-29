@@ -1,10 +1,13 @@
-"""GoogleSheetsStore logic against an in-memory fake of the gspread worksheet (no network).
+"""GoogleSheetsStore logic (four-tab layout: the master tab is "Jobs" with display headers) against an in-memory fake of the gspread worksheet (no network).
 Proves our diffing / manual-column protection / row-shift detection; does NOT prove real Google API behaviour."""
 import pytest
 
 from core.models import MASTER_COLUMNS, Job
 from integrations import google_sheets as G
 from integrations import sheet_schema as S
+
+
+APP, NOTE = S.JOBS_COLUMNS.index("Application Status"), S.JOBS_COLUMNS.index("Notes")
 
 
 class FakeWS:
@@ -47,7 +50,7 @@ def _a1(ref):
 
 def make_store(rows):
     store = G.GoogleSheetsStore.__new__(G.GoogleSheetsStore)
-    store.ws = {S.TAB_ALL: FakeWS([MASTER_COLUMNS] + rows)}
+    store.ws = {S.TAB_JOBS: FakeWS([S.JOBS_HEADERS] + rows)}
     store._hdr, store._rows, store._ids, store._pos = {}, [], [], {}
     store._retry_call = lambda fn, *a, **k: fn(*a, **k)
     return store
@@ -55,7 +58,7 @@ def make_store(rows):
 
 def row_for(job):
     rec = job.to_record()
-    return [rec[c] for c in MASTER_COLUMNS]
+    return [rec[c] for c in S.JOBS_COLUMNS]
 
 
 def job(i="a1", title="T"):
@@ -65,16 +68,16 @@ def job(i="a1", title="T"):
 def test_updates_only_changed_cells_and_keeps_manual_columns():
     j = job()
     store = make_store([row_for(j)])
-    store.ws[S.TAB_ALL].values[1][0] = "Applied"       # user edited manually in the sheet
-    store.ws[S.TAB_ALL].values[1][1] = "my note"
+    store.ws[S.TAB_JOBS].values[1][APP] = "Applied"       # user edited manually in the sheet
+    store.ws[S.TAB_JOBS].values[1][NOTE] = "my note"
     store.load_master()
     j.title = "New Title"
     j.application_status = "New"                         # program's copy is stale on purpose
     info = store.save_master([j])
-    vals = store.ws[S.TAB_ALL].values
+    vals = store.ws[S.TAB_JOBS].values
     assert info["changed"] == 1 and info["new"] == 0
-    assert vals[1][0] == "Applied" and vals[1][1] == "my note"
-    assert vals[1][MASTER_COLUMNS.index("Job Title")] == "New Title"
+    assert vals[1][APP] == "Applied" and vals[1][NOTE] == "my note"
+    assert vals[1][S.JOBS_COLUMNS.index("Job Title")] == "New Title"
 
 
 def test_unchanged_rows_write_nothing():
@@ -89,14 +92,14 @@ def test_new_rows_appended():
     store = make_store([row_for(j)])
     store.load_master()
     info = store.save_master([j, k])
-    assert info["new"] == 1 and store.ws[S.TAB_ALL].values[2][MASTER_COLUMNS.index("Internal Job ID")] == "b2"
+    assert info["new"] == 1 and store.ws[S.TAB_JOBS].values[2][S.JOBS_COLUMNS.index("Internal Job ID")] == "b2"
 
 
 def test_row_shift_detected_and_nothing_written():
     a, b = job("a1"), job("b2", "B")
     store = make_store([row_for(a), row_for(b)])
     store.load_master()
-    ws = store.ws[S.TAB_ALL]
+    ws = store.ws[S.TAB_JOBS]
     ws.values[1], ws.values[2] = ws.values[2], ws.values[1]      # user sorted the sheet mid-run
     a.title = "changed"
     with pytest.raises(G.SheetChangedError):

@@ -51,10 +51,10 @@ Do the first-run steps in [section 15](#15-windows-installation-and-setup) (`che
 ## 2. Key features
 
 - Four source families: **JobSpy**, **ATS public job boards**, **career-page JSON-LD**, and **optional paid Apify actors** (all off by default). Each source is independent; one failing never stops the others.
-- **Google Sheets is the only database** (no other DB). 16 tabs (the 13 requested plus *Company Registry*, *Location Verification Required* and the small technical *AI Cache* tab), permanent master "All Jobs".
+- **Google Sheets is the only database** (no other DB). **Four visible tabs** - *Dashboard*, *Jobs* (the single master database), *Company Registry*, *Run History* - plus one hidden technical *AI Cache* tab. Categories are a column plus filter views, not separate tabs.
 - Strict, configurable rules enforced in code; every decision is explained per job.
 - Unverified information never silently decides eligibility (company seed, ambiguous remote roles, unclear pay and experience all surface as *Verification Required* or a visible warning).
-- Your manual **Application Status** and **Notes** are never overwritten.
+- Your manual **Application Status, Applied Date, Follow-up Date and Personal Notes** are never overwritten.
 - Daily Gmail digest, GitHub Actions schedule, optional multi-provider AI helper (rules-based fallback always works; see [docs/AI_PROVIDERS.md](docs/AI_PROVIDERS.md)).
 
 ## 3. Eligibility rules
@@ -131,11 +131,12 @@ flowchart LR
   CP --> N
   AP --> N
   N --> M[merge + dedupe + history]
-  SH[(Google Sheets: All Jobs)] --> M
+  SH[(Google Sheets: Jobs)] --> M
   REG[Company Registry tab + seed] --> E
   M --> E[eligibility rules + scoring]
   E --> SH
-  E --> V[generated view tabs]
+  E --> RH[Run History tab]
+  SH --> DB[Dashboard formulas + filter views]
   E --> D[daily digest] --> G[Gmail]
 ```
 
@@ -151,10 +152,10 @@ sequenceDiagram
   participant GS as Google Sheets
   participant Mail as Gmail
   GH->>App: rebuild .env from APP_ENV_FILE
-  App->>GS: load All Jobs + Company Registry
+  App->>GS: load Jobs + Company Registry
   App->>Src: fetch (each source isolated)
   App->>App: normalise, dedupe, evaluate rules, score
-  App->>GS: write only changed cells, regenerate view tabs
+  App->>GS: write only changed cells, append Run History
   App->>Mail: digest of new or changed jobs
   GH->>GH: delete .env
 ```
@@ -173,18 +174,23 @@ The same posting on several sources is merged using source ids, canonical URLs a
 
 A 0-100 score for ranking only: function fit 30, experience 15, pay 15, location 10, company 7, job type 5, description quality 5, skills 5, freshness 5, direct apply link 3, with a plain-English *Match Explanation* per job. Strong >= 70, Possible >= 45 (configurable).
 
-## 11. Google Sheets database
+## 11. Google Sheets database (four tabs)
 
 | Tab | Purpose |
 |---|---|
-| **All Jobs** | Permanent master. Columns A-B (*Application Status*, *Notes*) are yours |
-| New Today, Strong Matches, Possible Matches, Paid Internships, Salary Undisclosed, Salary Verification Required, Company Verification Required, Experience Verification Required, Location Verification Required, Applied, Rejected and Closed | Generated each run. **Edit only in All Jobs.** |
-| Source Statistics, System Logs | Append-only history |
-| Company Registry | Your verified company facts (below) |
+| **Dashboard** (first) | KPI cards, three charts, source health, recent runs. **Every number is a live formula** over Jobs and Run History: nothing is typed in or written as a value |
+| **Jobs** | The ONE master database: every job ever found, once, under its stable *Job ID*. The *Eligibility Category* column replaces the old per-category tabs; named **filter views** (Data > Filter views) show New Today, Strong Matches, Possible Matches, Paid Internships, Needs Verification, Saved, Applied, Interviews, Offers, Rejected, Closed |
+| **Company Registry** | Your verified company facts (below) |
+| **Run History** | One compact record per run (*Run*), per connector (*Connector*), per sub-source (*Source*) and per e-mailed alert (*Alert*). Debug logs stay in the GitHub Actions log |
+| *AI Cache* (hidden) | Technical cache of AI answers: keeps AI cost down; safe to ignore |
 
-Safety: jobs are never deleted; only changed cells are written; your two manual columns are never written for existing rows; if rows were re-ordered during a run, the write is aborted. First/last-seen dates and all source URLs are kept. Quota/server errors are retried with back-off; permanent errors (permission, not found) are not. Meaning of every column: [docs/DATA_DICTIONARY.md](docs/DATA_DICTIONARY.md).
+**You edit four columns in Jobs and nothing else:** *Application Status* (dropdown: New, Saved, Applied, Interview, Offer, Rejected, Closed), *Applied Date*, *Follow-up Date*, *Personal Notes*. The program never writes them for an existing row. Technical columns (hashes, raw data, source keys ...) are hidden, not deleted. Meaning of every column: [docs/DATA_DICTIONARY.md](docs/DATA_DICTIONARY.md).
 
-**Company Registry.** Unknown companies are added automatically. Fill *Classification* and, for startups, *Founded Year*, *Employee Count* and an *Evidence / Source URL*. Your rows always win. The bundled `config/company_seed.yaml` (234 well-known employers) is **UNVERIFIED general knowledge with no recorded evidence**; jobs relying on it carry a visible warning, and `COMPANY_SEED_MODE=strict` (now the default) ignores it entirely for eligibility.
+Safety: jobs are never deleted; only changed cells are written; if rows were re-ordered during a run, the write is aborted; quota/server errors are retried with back-off. Tip: always use a **filter view**, never *sort*, on the Jobs tab.
+
+**Coming from the old 16-tab workbook?** Nothing is converted automatically. Run `python main.py migrate-sheet` (a harmless preview) and follow [docs/MIGRATION.md](docs/MIGRATION.md). A production run against an un-migrated workbook stops with that instruction and changes nothing. If a migration is ever interrupted, follow the *Recovery* section of that document (`--restore-registry`).
+
+**Company Registry.** Unknown companies behind jobs that survive every other rule are added automatically (companies behind rejected jobs are not). Fill *Classification* and, for startups, *Founding Year*, *Employee Count* and an *Evidence URL*, then set *Verification Status = Verified*. Name variants (Flex / Flex Ltd / FLEX (India), Lowe's / Lowes) resolve to one row. For well-known employers the bundled `config/company_seed.yaml` supplies a **Suggested Classification** (unverified general knowledge, never used for eligibility): if you agree, just set *Verification Status = Verified* and it counts from then on. `python main.py registry-suggest --apply` fills suggestions for rows already in the sheet.
 
 ## 12. Daily automation
 
@@ -329,7 +335,11 @@ python main.py demo               # works with no accounts
 **E. First run (in this order)**
 
 ```powershell
-python main.py check               # validates .env, opens the sheet, creates the tabs
+python main.py migrate-sheet       # ONE TIME, only if your sheet still has the old 16 tabs: preview (changes nothing)
+python main.py migrate-sheet --apply --confirm MIGRATE   # ... then apply (local backup first; old tabs hidden, never deleted)
+python main.py setup-sheet         # refresh Dashboard / filter views / dropdowns
+python main.py registry-suggest    # preview seed suggestions for the Company Registry (--apply writes them)
+python main.py check               # validates .env, opens the sheet, creates the tabs (on an OLD 16-tab workbook it stops with the migration message and writes nothing)
 python main.py validate-targets    # tests each ATS board (internet)
 python main.py check-ai             # tiny real test of each AI provider
 python main.py run --dry-run       # READ-ONLY: reads the Sheet, fetches free sources, evaluates; no Sheet change, no e-mail, no Apify, no AI (unless DRY_RUN_ALLOW_AI=true)
@@ -361,7 +371,7 @@ Each is optional and skipped when it has no key. Python rules always run first a
 answers are cached in the "AI Cache" tab. Full guide, limits and troubleshooting: [docs/AI_PROVIDERS.md](docs/AI_PROVIDERS.md).
 
 ```powershell
-python main.py show-config   # which models are really in effect + how many Apify tokens (never their values)
+python main.py show-config   # which models are really in effect + every Apify limit and whether it came from .env or a default (never token values)
 python main.py check-ai      # tiny real test of every enabled provider
 ```
 
@@ -444,11 +454,11 @@ Provided as is, without warranty. Job-board terms of service may restrict automa
 ## 21. Final safety patch (what changed and how to test it)
 
 - **Scheduled production is off until you switch it on.** Cron `30 3 * * *` is unchanged, but the job needs repo variable `ENABLE_SCHEDULED_PRODUCTION=true`. Missing or `false` = skipped. Manual runs default to Dry Run.
-- **Dry Run is read-only.** It validates the spreadsheet structure without repairing it (every required tab and its headers: All Jobs, Company Registry, Source Statistics, System Logs and all generated views; extra columns of yours are fine; missing tabs, empty header rows and missing columns are reported and the run stops with exit code 3), writes nothing, sends no e-mail, never executes paid connectors (Apify) and makes no AI requests unless `DRY_RUN_ALLOW_AI=true`. The report lists every skipped operation. `main.py check` and normal runs still prepare the tabs.
+- **Dry Run is read-only.** It validates the spreadsheet structure without repairing it (every required tab and its headers: Jobs, Company Registry, Run History; extra columns of yours are fine; missing tabs, empty header rows and missing columns are reported and the run stops with exit code 3), writes nothing, sends no e-mail, never executes paid connectors (Apify) and makes no AI requests unless `DRY_RUN_ALLOW_AI=true`. The report lists every skipped operation. `main.py check` and normal runs still prepare the tabs.
 - **`COMPANY_SEED_MODE=strict` is the default.** Unverified seed data never counts as verified evidence. Startups need age >= 5 and >= 90 employees; unknown values mean *Company Verification Required*.
 - **Apify** stays off by default and is gated by Dry Run, the master switch, token, approved budget, per-actor switch and spending caps; a failed call is never retried as a new paid run.
 - **AI function labels are checked.** A suggested function needs at least 2 of its own keywords in the posting to be accepted; 1 keyword = kept as "(unverified)" with the lowest score and a flag; 0 = rejected.
-- **Test it:** `python -m pytest -q` (419 tests, all offline/mocked; the 5 workflow-script tests need `bash` and skip without it), `python -m compileall -q .`, `python main.py demo`.
+- **Test it:** `python -m pytest -q` (see docs/TESTING.md for the current count; all offline/mocked; the 5 workflow-script tests need `bash` and skip without it), `python -m compileall -q .`, `python main.py demo`.
 
 
 ## 22. Multiple Apify tokens
