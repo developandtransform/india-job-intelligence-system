@@ -17,7 +17,8 @@ from core.models import MAX_CELL_CHARS, Job
 from core.textutil import norm_company, norm_text, short_hash
 from processing.deduplication import JobIndex, dedupe_batch, merge_into, sources_label
 from processing import categories as C
-from processing.eligibility import EvalContext, evaluate_job, is_out_of_scope
+from processing import ai_parse as AP
+from processing.eligibility import EvalContext, _ai_state, _ruled_out_without_ai, evaluate_job, is_out_of_scope
 
 log = logging.getLogger("lifecycle")
 
@@ -46,6 +47,7 @@ class MergeStats:
     verification_not_stored: int = 0                         # ... of which not stored because PERSIST_VERIFICATION_JOBS=false
     duplicates_removed: int = 0                              # batch duplicates + sightings of jobs already stored
     run_dates_backfilled: int = 0
+    ai_parse_deferred: int = 0                               # v2.2.0: new postings the AI could not read AND the rules reject: not stored, retried next run
 
 
 def _fingerprint(j: Job) -> str:
@@ -129,6 +131,14 @@ def merge_into_master(master: dict[str, Job], incoming: list[Job], completed_sco
         by_fp.setdefault(_fingerprint(j), []).append(j)
     touched: set[str] = set()
     evaluated: set[str] = set()
+    parser = ctx.parser
+    limit = settings.maximum_experience_years
+    if parser is not None:               # v2.2.0: AI reads every NEW posting before anything is classified (queue: most useful first)
+        parser.begin()
+        fresh = [inc for inc in unique if index.find(inc) is None]
+        for inc in fresh:
+            inc.is_new_sighting, inc.dirty = True, True
+        parser.process(sorted(fresh, key=lambda x: _ruled_out_without_ai(x, ctx)), limit)
 
     for inc in unique:
         match = index.find(inc)
@@ -147,6 +157,10 @@ def merge_into_master(master: dict[str, Job], incoming: list[Job], completed_sco
         inc.dirty = True
         evaluate_job(inc, ctx)
         evaluated.add(inc.internal_id)
+        if inc.ai_deferred:                       # AI had no capacity and the rules reject it: nothing stored, nothing lost silently
+            st.ai_parse_deferred += 1
+            parser.stats.deferred_not_stored += 1
+            continue
         # ---- ELIGIBILITY GATE (v2.1.0): relevance (score / Strong / Possible) never overrides a failed hard rule
         if inc.category == C.EXCLUDED:
             reason = rejection_reason(inc)
@@ -205,6 +219,22 @@ def merge_into_master(master: dict[str, Job], incoming: list[Job], completed_sco
         if j.job_status == "Active" and age >= settings.stale_after_days:
             j.job_status = "Possibly Closed"
             st.possibly_closed += 1
+
+    if parser is not None:                    # stored jobs the AI has not read (or whose text changed): pending first, then older backlog
+        urgent, backlog = [], []
+        for j in master.values():
+            if j.job_status == "Closed" or parser.outcome(j) is not None:
+                continue
+            a = _ai_state(j)
+            if a.get("s") == "parsed" and a.get("h") == AP.parse_key(j):
+                continue
+            (backlog if not a else urgent).append(j)
+        cap = settings.ai_parse_backfill_max_per_run
+        parser.stats.backfilled = 0
+        parser.process(urgent, limit)
+        for j in backlog[:cap]:
+            parser.parse_one(j, limit)
+            parser.stats.backfilled += 1
 
     # (re)evaluate everything else: rules, thresholds and the company registry may have changed
     for j in master.values():

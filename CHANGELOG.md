@@ -1,6 +1,10 @@
 # Changelog
 
-See `CHANGELOG-v2.1.3.md` for the 2.1.3 entry (final security, reliability and regression release).
+See `docs/release-notes/CHANGELOG-v2.2.3.md` for the 2.2.3 patch (complete May-30 guard, accurate retirement diagnostics); `CHANGELOG-v2.2.2.md` for the 2.2.2 patch (Cloudflare default model replaced after the 2026-11-20 retirements), and `docs/release-notes/CHANGELOG-v2.2.1.md` for the 2.2.1 corrective release.
+
+See `docs/release-notes/CHANGELOG-v2.2.0.md` for the 2.2.0 entry (AI-first multi-model job parsing).
+
+See `docs/release-notes/CHANGELOG-v2.1.3.md` for the 2.1.3 entry (final security, reliability and regression release).
 
 ## 2.1.2 - crawler redirect hardening (patch; `contacts/sources.py` only)
 ### Fixed

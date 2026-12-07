@@ -2,6 +2,8 @@
 
 A personal, automated India job-discovery pipeline: multiple sources, strict eligibility rules, Google Sheets history, daily e-mail digest. **It never applies to jobs for you.**
 
+> **v2.2.0 - AI-first job parsing:** every fetched job is read by AI (all your configured *free* providers) before it is classified. See [docs/AI_PARSING.md](docs/AI_PARSING.md), [docs/release-notes](docs/release-notes/) and run `python main.py ai-providers`.
+
 ## Table of contents
 
 1. [Project introduction](#1-project-introduction)
@@ -424,7 +426,7 @@ pytest -q
 python main.py demo
 ```
 
-Result at v2.1.3: **842 Python tests + 67 website tests passed** (all mocked; earlier releases reported fewer) (Linux, Python 3.13), compile check clean, demo runs. The tests cover every rule table above, dedup, history and manual-status preservation, Sheets diffing/retries (fake), HTTP retries (local loopback server), e-mail escaping, config/credentials, Apify gating/limits (fake), AI providers/router/cache (fakes), monitoring, board discovery (fake), digest caps and workflow settings. **Not tested:** any live network call, real Google/Gmail APIs, GitHub Actions. See [docs/TESTING.md](docs/TESTING.md).
+Result at v2.2.3: **1058 Python tests + 67 website tests passed** (all mocked; earlier releases reported fewer) (Linux, Python 3.13), compile check clean, demo runs. The tests cover every rule table above, dedup, history and manual-status preservation, Sheets diffing/retries (fake), HTTP retries (local loopback server), e-mail escaping, config/credentials, Apify gating/limits (fake), AI providers/router/cache (fakes), monitoring, board discovery (fake), digest caps and workflow settings. **Not tested:** any live network call, real Google/Gmail APIs, GitHub Actions. See [docs/TESTING.md](docs/TESTING.md).
 
 ## 20. Troubleshooting
 

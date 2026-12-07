@@ -310,3 +310,15 @@ def test_dry_run_with_ai_enabled_blocks_on_a_broken_ai_cache_tab_without_modifyi
     ai = AIAssistant(AIRouter([FakeProvider(answer=role_aware_answer)]))
     out = run_pipeline(dry_cfg(dry_run_allow_ai=True), sheets_store(sheet), [StubConnector([mk("1", desc=GOOD)])], today=TODAY, ai=ai)
     assert sheet.log == [] and any(S.TAB_AI_CACHE in b for b in out.blocked)
+
+
+def test_dry_run_with_ai_parsing_opt_in_reads_jobs_but_writes_nothing(monkeypatch):
+    """v2.2.0: the AI-first parser also respects the read-only dry run (mocked)."""
+    import processing.pipeline as P
+    monkeypatch.setattr(P, "send_email", MailSpy())
+    sheet = RecSheet(full_tabs())
+    prov = FakeProvider(answer={"fields": {}})
+    j = mk("z2", title="Business Development Executive", desc="Experience: 1-2 years. CTC: 10 LPA. " + "A long description of the role. " * 12)
+    cfg = dataclasses.replace(dry_cfg(dry_run_allow_ai=True), ai_parse_enabled=True)
+    P.run_pipeline(cfg, sheets_store(sheet), [StubConnector([j])], today=TODAY, ai=AIAssistant(AIRouter([prov])))
+    assert prov.calls == 1 and sheet.log == []

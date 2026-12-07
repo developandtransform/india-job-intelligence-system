@@ -4,6 +4,7 @@
   python main.py check     validate .env and Google Sheets access (no jobs fetched)
   python main.py validate-targets   test every ATS board in config/targets.yaml
   python main.py check-ai  send one tiny real request to the AI provider(s)
+  python main.py ai-providers  list configured AI providers/models and which are usable (no network)
   python main.py discover-boards  verify candidate ATS boards (writes a CSV to review; edits nothing)
   python main.py registry-queue   companies to verify first, by number of relevant jobs
   python main.py migrate-sheet   PREVIEW of the one-time move from the 16-tab workbook to the four-tab layout (changes nothing)
@@ -344,7 +345,39 @@ def _skip_reason(settings, name: str) -> str:
         return "no API key" if name != "cloudflare" else "no CLOUDFLARE_API_TOKEN"
     if name == "cloudflare" and not cfg.get("account_id"):
         return "no CLOUDFLARE_ACCOUNT_ID"
+    from integrations.ai_free import free_eligibility
+    ok, why = free_eligibility(name, cfg, settings)
+    if not ok:
+        return "left out - " + why
     return "not in AI_PROVIDER_ORDER"
+
+
+def cmd_ai_providers(args) -> int:
+    """Which AI providers/models are configured, which are usable and why - NO network call, no key is ever printed."""
+    from integrations.ai_free import free_eligibility
+    settings = load_settings()
+    print(f"AI_ENABLED={'true' if settings.ai_enabled else 'false'}   AI_PARSE_ENABLED={'true' if settings.ai_parse_enabled else 'false'}")
+    print(f"Priority order: {', '.join(settings.ai_provider_order)}"
+          + ("  (+ custom, last)" if settings.custom_enabled and "custom" not in settings.ai_provider_order else ""))
+    usable = 0
+    for name in [*settings.ai_provider_order, *(["custom"] if settings.custom_enabled and "custom" not in settings.ai_provider_order else [])]:
+        cfg = settings.provider_config(name)
+        has_key = bool(cfg["api_key"]) and (name != "cloudflare" or bool(cfg.get("account_id")))
+        free, why = free_eligibility(name, cfg, settings)
+        if not cfg["enabled"]:
+            verdict = f"NOT USED: {name.upper()}_ENABLED=false"
+        elif not has_key:
+            verdict = "NOT USED: credentials missing"
+        elif not free:
+            verdict = f"NOT USED (free tier not established): {why}"
+        else:
+            verdict, usable = "USABLE", usable + 1
+        print(f"- {name:<10} model={cfg['model'] or '-':<34} key={'set' if has_key else 'missing'}  max calls/run={cfg['max_calls']:<4} {verdict}")
+        if verdict == "USABLE":
+            print(f"             free basis: {why}")
+    print(f"\n{usable} usable free provider(s). Jobs are spread across all of them; jobs that no provider can read yet stay 'AI Processing Pending'.")
+    print("The program cannot see your billing settings at each vendor - keep billing OFF on every key you use here.")
+    return 0
 
 
 def cmd_show_config(args) -> int:
@@ -491,6 +524,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("check")
     sub.add_parser("validate-targets")
     sub.add_parser("check-ai")
+    sub.add_parser("ai-providers")
     sub.add_parser("notify-failure")
     d = sub.add_parser("discover-boards")
     d.add_argument("--file", default="config/board_candidates.csv")
@@ -519,7 +553,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
     return {"demo": cmd_demo, "check": cmd_check, "validate-targets": cmd_validate_targets, "run": cmd_run,
-            "check-ai": cmd_check_ai, "notify-failure": cmd_notify_failure, "discover-boards": cmd_discover_boards, "registry-queue": cmd_registry_queue, "show-config": cmd_show_config,
+            "check-ai": cmd_check_ai, "ai-providers": cmd_ai_providers, "notify-failure": cmd_notify_failure, "discover-boards": cmd_discover_boards, "registry-queue": cmd_registry_queue, "show-config": cmd_show_config,
             "migrate-sheet": cmd_migrate_sheet, "setup-sheet": cmd_setup_sheet, "registry-suggest": cmd_registry_suggest,
             "audit-eligibility": cmd_audit_eligibility, "upgrade-sheet": cmd_upgrade_sheet, "research-contacts": cmd_research_contacts}[args.cmd](args)
 

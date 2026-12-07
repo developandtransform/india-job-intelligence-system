@@ -34,8 +34,8 @@ export function githubConfig() {
   const repo = read("GITHUB_REPO");
   const token = read("GITHUB_DISPATCH_TOKEN");
   if (!owner || !repo || !token) return null;
-  return { owner, repo, token, workflow: read("GITHUB_WORKFLOW_FILE") || "daily_jobs.yml", ref: read("GITHUB_REF") || "main" };
+  return { owner, repo, token, workflow: read("GITHUB_WORKFLOW_FILE") || "daily_jobs.yml", ref: read("GITHUB_DISPATCH_REF") || "main" };
 }
 
-export const APP_VERSION = "2.1.3";
+export const APP_VERSION = "2.2.3";
 export const isProd = () => process.env.NODE_ENV === "production";

@@ -1,6 +1,6 @@
 {
   "name": "india-job-intelligence-web",
-  "version": "2.1.3",
+  "version": "2.2.3",
   "private": true,
   "description": "India Job Intelligence - private dashboard (reads Google Sheets, dispatches the GitHub Actions workflow)",
   "engines": {

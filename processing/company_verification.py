@@ -43,6 +43,38 @@ _NAME_HINTS = [
 ]
 
 
+# Explicit wording that names an ESTABLISHED (non-startup) class. Used for a source's company-type label and for the AI-read
+# company type (v2.2.1). Deliberately short: banks/consultancies by name or vague words ("leading", "growing") never match.
+_LABELS = [
+    ("MNC", re.compile(r"(?<!non[- ])\bmnc\b|multi-?national", re.I)),
+    ("Large Indian company", re.compile(r"large indian (?:company|conglomerate|enterprise|group|corporate)|indian conglomerate", re.I)),
+    ("Established company", re.compile(r"(?:well[- ])?established (?:company|organi[sz]ation|firm|enterprise|corporate)|fortune\s*(?:global\s*)?\d{2,4}\b|"
+                                      r"publicly (?:listed|traded)|listed (?:company|on (?:nse|bse|nasdaq|nyse))", re.I)),
+]
+
+
+def label_to_classification(text: str) -> str:
+    """'multinational' -> 'MNC' ... or '' when the text does not explicitly name an established-company class."""
+    for cls, rx in _LABELS:
+        if rx.search(text or ""):
+            return cls
+    return ""
+
+
+def stated_age(hints: dict) -> tuple[float, float, str] | None:
+    """An EXPLICIT company age ("12 years old", "over 10 years") as (lowest, highest, text). It never becomes a founding year.
+    "over N" gives a lower bound only; a plain "N years" is read with +-1 year of slack, so nothing is rounded in the company's favour."""
+    try:
+        n = float(hints.get("age_years"))
+    except (TypeError, ValueError):
+        return None
+    if not 0 < n <= 300:
+        return None
+    if hints.get("age_lower_only"):
+        return n, 999.0, f"{fmt_num(n)}+ (stated)"
+    return max(0.0, n - 1.0), n + 1.0, f"~{fmt_num(n)} (stated)"
+
+
 @dataclass
 class CompanyRecord:
     name: str
@@ -232,11 +264,16 @@ def startup_language(text: str) -> bool:
 
 
 # --------------------------------------------------------------- decision
-def _startup_test(founded: str, employees: str, min_age: float, min_emp: int, today: date) -> tuple[str, str, str, str]:
-    """Return (status, startup_status, age_text, reason) for a company known/assumed to be a startup."""
+def _startup_test(founded: str, employees: str, min_age: float, min_emp: int, today: date,
+                  stated: tuple[float, float, str] | None = None) -> tuple[str, str, str, str]:
+    """Return (status, startup_status, age_text, reason) for a company known/assumed to be a startup.
+    ``stated`` (an explicit age with no founding year) is used ONLY when no founding year is known; thresholds are unchanged."""
     bounds = age_bounds(founded, today)
+    from_stated = bounds is None and stated is not None
+    if from_stated:
+        bounds = (stated[0], stated[1])
     lo_e, hi_e = parse_employees(employees)
-    age_text = "" if not bounds else (fmt_num(round(bounds[0], 1)) if abs(bounds[0] - bounds[1]) < 0.05
+    age_text = "" if not bounds else (stated[2] if from_stated else fmt_num(round(bounds[0], 1)) if abs(bounds[0] - bounds[1]) < 0.05
                                        else f"{fmt_num(round(bounds[0], 1))}-{fmt_num(round(bounds[1], 1))}")
     age_ok = None if bounds is None else (True if bounds[0] >= min_age else (False if bounds[1] < min_age else None))
     emp_ok = None if lo_e is None else (True if lo_e >= min_emp else (False if (hi_e is not None and hi_e < min_emp) else None))
@@ -265,6 +302,7 @@ def evaluate_company(name: str, description: str, hints: dict, registry: Company
     founded = str(hints.get("founded_year") or "")
     employees = str(hints.get("employees") or "")
     guess = name_hint(name)
+    stated = stated_age(hints)
 
     # 1) registry (sheet > seed) is authoritative for classification
     if rec and rec.classification:
@@ -281,20 +319,33 @@ def evaluate_company(name: str, description: str, hints: dict, registry: Company
             return CompanyResult(ELIGIBLE, rec.classification, "Not a startup (unverified)" if unverified_seed else "Not a startup",
                                  rec.evidence or rec.verified_by, f, "", e,
                                  f"classified as {rec.classification}; startup limits do not apply", unverified=unverified_seed)
-        status, ss, age_text, reason = _startup_test(f, e, min_age, min_emp, today)
+        status, ss, age_text, reason = _startup_test(f, e, min_age, min_emp, today, None if f else stated)
         return CompanyResult(status, "Startup", ss, rec.evidence or rec.verified_by, f, age_text, e, reason)
 
     # 2a) the source labels the company type explicitly (e.g. IIMJobs "companyType")
     ctype = str(hints.get("company_type") or "").lower()
-    if re.search(r"(?<!non[- ])\bmnc\b|multinational", ctype):
-        return CompanyResult(ELIGIBLE, "MNC", "Not a startup", "Source label: company type " + ctype, "", "", "",
-                             "source labels it an MNC; startup limits do not apply")
-    # 2) the source itself supplied founded year and/or headcount
-    if founded or employees:
-        status, ss, age_text, reason = _startup_test(founded, employees, min_age, min_emp, today)
+    cls = label_to_classification(ctype)
+    from_ai = hints.get("company_type_source") == "ai"
+    if cls and from_ai and startup_language(description):
+        cls = ""                                   # the posting calls itself a startup while the AI read "MNC/established": conflict -> verify
+    if cls:
+        if from_ai:
+            return CompanyResult(ELIGIBLE, cls, "Not a startup", "AI-read company type (quote verified): " + str(hints.get("company_type_evidence") or ctype)[:200],
+                                 "", "", "", f"the posting states it is a {cls}; startup limits do not apply")
+        return CompanyResult(ELIGIBLE, cls, "Not a startup", "Source label: company type " + ctype, "", "", "",
+                             f"source labels it {'an MNC' if cls == 'MNC' else 'a ' + cls}; startup limits do not apply")
+    # 2) the source itself supplied founded year and/or headcount (or the posting states the company's age)
+    if founded and stated and age_bounds(founded, today) is not None:
+        b = age_bounds(founded, today)
+        if b[1] < stated[0] or b[0] > stated[1]:
+            return CompanyResult(VERIFY, guess + " (guess)" if guess else "", "Verification required", "Founding year and stated age disagree",
+                                 founded, "", employees, f"founding year {founded} and the stated age {stated[2]} do not match - verify", unknown=True)
+    if founded or employees or stated:
+        status, ss, age_text, reason = _startup_test(founded, employees, min_age, min_emp, today, stated)
         if status == ELIGIBLE:
             return CompanyResult(ELIGIBLE, "Unclassified (meets startup thresholds)", "Meets startup thresholds regardless of category",
-                                 "Source-provided company data", founded, age_text, employees, reason)
+                                 "Source-provided company data" + (" + AI-read stated age (quote verified)" if stated and not founded else ""),
+                                 founded, age_text, employees, reason)
         if status == EXCLUDED and startup_language(description):
             return CompanyResult(EXCLUDED, "Startup (self-described)", ss, "Source-provided data + startup wording in description",
                                  founded, age_text, employees, reason)

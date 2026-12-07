@@ -17,6 +17,7 @@ def settings(**over):
     # The production default is COMPANY_SEED_MODE=strict (see tests/test_strict_company_default.py). The rule tests below
     # use well-known seed companies (Infosys ...) only as a convenient employer, so they opt in to "flag" explicitly.
     over.setdefault("company_seed_mode", "flag")
+    over.setdefault("ai_parse_enabled", False)              # the legacy AI-assist tests; v2.2.0 parsing tests opt in (tests/test_v22_*.py)
     over.setdefault("contact_research_enabled", False)      # tests never touch the network; contact tests build their own fakes
     return dataclasses.replace(load_settings(environ={}, env_path=Path("/nonexistent/.env")), **over)
 
