@@ -19,15 +19,16 @@ SALARY_VERIFY = "Salary Verification Required"
 COMPANY_VERIFY = "Company Verification Required"
 EXPERIENCE_VERIFY = "Experience Verification Required"
 LOCATION_VERIFY = "Location Verification Required"
+AI_PENDING = "AI Processing Pending"
 EXCLUDED = "Excluded"
 
 QUALIFYING = (STRONG, POSSIBLE, INTERNSHIP)
-VERIFICATION = (EXPERIENCE_VERIFY, COMPANY_VERIFY, SALARY_VERIFY, SALARY_UNDISCLOSED, LOCATION_VERIFY)
-ALL_CATEGORIES = [*QUALIFYING, SALARY_UNDISCLOSED, SALARY_VERIFY, COMPANY_VERIFY, EXPERIENCE_VERIFY, LOCATION_VERIFY, EXCLUDED]
+VERIFICATION = (EXPERIENCE_VERIFY, COMPANY_VERIFY, SALARY_VERIFY, SALARY_UNDISCLOSED, LOCATION_VERIFY, AI_PENDING)
+ALL_CATEGORIES = [*QUALIFYING, SALARY_UNDISCLOSED, SALARY_VERIFY, COMPANY_VERIFY, EXPERIENCE_VERIFY, LOCATION_VERIFY, AI_PENDING, EXCLUDED]
 
 SHORT_LABEL = {STRONG: "Strong", POSSIBLE: "Possible", INTERNSHIP: "Internship", SALARY_UNDISCLOSED: "Salary undisclosed",
                SALARY_VERIFY: "Salary to verify", COMPANY_VERIFY: "Company to verify", EXPERIENCE_VERIFY: "Experience to verify",
-               LOCATION_VERIFY: "Location to verify", EXCLUDED: "Rejected"}
+               LOCATION_VERIFY: "Location to verify", AI_PENDING: "AI pending", EXCLUDED: "Rejected"}
 
 BLURB = {
     STRONG: "Meets every hard rule and is a strong fit for your target functions.",
@@ -38,6 +39,7 @@ BLURB = {
     COMPANY_VERIFY: "Startup age/size (or the company type) could not be verified - fill the Company Registry.",
     EXPERIENCE_VERIFY: "Experience requirement missing, open-ended or contradictory.",
     LOCATION_VERIFY: "Remote or vague location with no stated eligibility for candidates in India.",
+    AI_PENDING: "AI has not read this job yet (free quota used up or providers down); it is retried on the next run.",
     EXCLUDED: "A hard rule is clearly failed.",
 }
 

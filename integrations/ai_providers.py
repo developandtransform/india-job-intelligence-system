@@ -405,12 +405,12 @@ class CloudflareProvider(Provider):
         if not self.api_key:
             raise AIError(self.name, CONFIG, "CLOUDFLARE_API_TOKEN is empty")
         if not re.match(r"^@?[A-Za-z0-9][A-Za-z0-9._/\-]*$", self.model or ""):
-            raise AIError(self.name, CONFIG, f"CLOUDFLARE_MODEL {self.model!r} is not valid (example: @cf/meta/llama-3.1-8b-instruct)")
+            raise AIError(self.name, CONFIG, f"CLOUDFLARE_MODEL {self.model!r} is not valid (example: @cf/google/gemma-4-26b-a4b-it)")
         url = f"https://api.cloudflare.com/client/v4/accounts/{self.account_id}/ai/run/{self.model}"
         headers = {"Authorization": f"Bearer {self.api_key}", "Content-Type": "application/json"}
         body = {"messages": [{"role": "system", "content": "You answer only with one valid JSON object."},
                              {"role": "user", "content": prompt}],
-                "response_format": {"type": "json_object"}, "temperature": 0, "max_tokens": 600}
+                "response_format": {"type": "json_object"}, "temperature": 0, "max_tokens": 2048}   # the 26-field job parse needs more than 600
         return url, headers, body
 
     def classify(self, status: int, data: Any, text: str) -> str:
@@ -430,6 +430,9 @@ class CloudflareProvider(Provider):
         if not isinstance(res, dict):
             raise AIError(self.name, MALFORMED, "no 'result' in the answer")
         out = res.get("response")
+        if out is None and isinstance(res.get("choices"), list) and res["choices"]:      # newer models answer in chat-completion shape
+            msg = (res["choices"][0] or {}).get("message") or {}
+            out = msg.get("content")
         if isinstance(out, dict):                                     # JSON mode may already return an object
             return out
         if not isinstance(out, str) or not out.strip():

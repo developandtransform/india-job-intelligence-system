@@ -120,6 +120,17 @@ APPLICATION_STATUSES = ["New", "Saved", "Applied", "Interview", "Rejected", "Off
 from processing.categories import ALL_CATEGORIES as CATEGORIES  # noqa: E402  (single definition, see processing/categories.py)
 
 
+def _raw_json(val: dict) -> str:
+    """JSON that always stays valid within MAX_RAW_CHARS: whole keys are dropped from the END (the AI provenance key is first)
+    instead of cutting the text mid-way, which would make the cell unreadable and lose every key."""
+    d = dict(val)
+    while True:
+        text = json.dumps(d, ensure_ascii=False, default=str)
+        if len(text) <= MAX_RAW_CHARS or len(d) <= 1:
+            return text[:MAX_RAW_CHARS] if len(d) <= 1 and len(text) > MAX_RAW_CHARS else text
+        d.pop(next(reversed(d)))
+
+
 @dataclass
 class Job:
     # ---- persisted (see FIELD_MAP) ----
@@ -218,6 +229,7 @@ class Job:
     full_description: str = ""                   # untruncated text used for extraction
     is_new_sighting: bool = True                 # False for records loaded from the sheet
     dirty: bool = True                           # needs re-extraction of experience/salary
+    ai_deferred: bool = False                    # v2.2.0: AI had no capacity AND the rules already reject it: not stored, retried next run
 
     # ------------------------------------------------------------------ io
     def to_record(self) -> dict[str, str]:
@@ -227,7 +239,7 @@ class Job:
             if kind == "list":
                 text = "\n".join(dict.fromkeys(v for v in val if v))
             elif kind == "json":
-                text = json.dumps(val, ensure_ascii=False, default=str)[:MAX_RAW_CHARS] if val else ""
+                text = _raw_json(val) if val else ""
             elif val is None:
                 text = ""
             else:
@@ -267,5 +279,5 @@ class Job:
 
 
 EPHEMERAL = {"hint_exp_text", "hint_exp_min", "hint_exp_max", "hint_salary", "hint_company",
-             "hint_country", "hint_remote", "full_description", "is_new_sighting", "dirty"}
+             "hint_country", "hint_remote", "full_description", "is_new_sighting", "dirty", "ai_deferred"}
 PERSISTED_ATTRS = [f.name for f in fields(Job) if f.name not in EPHEMERAL]

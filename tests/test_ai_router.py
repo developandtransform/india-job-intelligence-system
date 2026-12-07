@@ -15,7 +15,7 @@ FAST = dict(sleep=lambda s: None, rand=lambda: 0.5)
 
 def groq(*r, **kw): return GroqProvider("gsk_" + "x" * 30, "openai/gpt-oss-20b", FakeHttp(*r), **FAST, **kw)
 def gem(*r, **kw): return GeminiProvider("k" * 20, "gemini-3.8-flash", FakeHttp(*r), **FAST, **kw)
-def cf(*r, **kw): return CloudflareProvider("tok" * 10, "@cf/meta/llama-3.1-8b-instruct", FakeHttp(*r), account_id=ACC, **FAST, **kw)
+def cf(*r, **kw): return CloudflareProvider("tok" * 10, "@cf/google/gemma-4-26b-a4b-it", FakeHttp(*r), account_id=ACC, **FAST, **kw)
 def orr(*r, **kw): return OpenRouterProvider("sk-or-v1-" + "y" * 30, "openrouter/free", FakeHttp(*r), **FAST, **kw)
 
 
@@ -33,7 +33,7 @@ def test_cloudflare_request_and_both_response_shapes():
     p = cf(R(200, cf_body(OKJ)))
     assert p.complete_json("x")["ok"] is True
     url, kw = p.http.calls[0]
-    assert url == f"https://api.cloudflare.com/client/v4/accounts/{ACC}/ai/run/@cf/meta/llama-3.1-8b-instruct"
+    assert url == f"https://api.cloudflare.com/client/v4/accounts/{ACC}/ai/run/@cf/google/gemma-4-26b-a4b-it"
     assert cf(R(200, cf_body({"ok": True, "word": "pong"}))).complete_json("x")["word"] == "pong"
 
 
@@ -83,7 +83,7 @@ def test_cloudflare_json_mode_failure_and_malformed():
 
 
 def test_cloudflare_bad_account_id_is_config_error_without_request():
-    p = CloudflareProvider("t", "@cf/meta/llama-3.1-8b-instruct", FakeHttp(R(200, cf_body(OKJ))), account_id="abc", **FAST)
+    p = CloudflareProvider("t", "@cf/google/gemma-4-26b-a4b-it", FakeHttp(R(200, cf_body(OKJ))), account_id="abc", **FAST)
     with pytest.raises(AIError) as e:
         p.complete_json("x")
     assert e.value.kind == CONFIG and p.http.calls == []
@@ -231,7 +231,7 @@ def test_check_ai_cli_tests_each_provider_independently(capsys, monkeypatch):
 def test_custom_provider_from_settings_only_and_request_url():
     from integrations.ai_providers import CustomProvider
     env = {"CUSTOM_ENABLED": "true", "CUSTOM_BASE_URL": "https://api.example-ai.com/v1/", "CUSTOM_API_KEY": "ck" * 10,
-           "CUSTOM_MODEL": "some-model-8b", "GROQ_API_KEY": "gsk_" + "a" * 30}
+           "CUSTOM_MODEL": "some-model-8b", "CUSTOM_FREE_CONFIRMED": "true", "GROQ_API_KEY": "gsk_" + "a" * 30}
     s = load_settings(environ=env)
     provs = build_providers(s, FakeHttp(R(200, openai_body(OKJ))))
     assert [p.name for p in provs] == ["groq", "custom"]                      # enabled -> appended last automatically

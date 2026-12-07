@@ -13,6 +13,7 @@ from core.models import Job
 from integrations import sheet_schema as S
 from integrations.email import send_email
 from processing.ai_cache import AICache
+from processing.ai_parse import AIParser
 from integrations.store import Store
 from processing.company_verification import CompanyRegistry
 from processing.eligibility import EvalContext
@@ -71,7 +72,7 @@ def _stat_rows(today: str, results: list[ConnectorResult], new_by_source: dict[s
     return rows
 
 
-def ai_stat_rows(today: str, ai, usage) -> list[list[str]]:
+def ai_stat_rows(today: str, ai, usage, parser=None) -> list[list[str]]:
     """Source Statistics rows for AI, built from counters measured during this run (the 'Notes' column holds the detail;
     token figures are chars/4 and labelled as estimates)."""
     now = datetime.now(timezone.utc).strftime("%H:%M:%S")
@@ -91,6 +92,10 @@ def ai_stat_rows(today: str, ai, usage) -> list[list[str]]:
                      f"ai_function_accepted={len(usage.fn_accepted)}; ai_function_uncertain={len(usage.fn_uncertain)}; ai_function_rejected={len(usage.fn_rejected)}; "
                      f"skipped_already_excluded={usage.skipped_ineligible}; skipped_thin_text={usage.skipped_thin_text}; "
                      f"skipped_ai_unavailable={usage.skipped_unavailable}; est_prompt_tokens~{usage.prompt_chars // 4}")]]
+    if parser is not None:
+        ps = parser.stats
+        rows.append(base + ["AI", "parsing", "ok" if ps.pending == 0 else "pending", "0", "0", "0", "0", "0", "0", "0", str(sum(ps.errors.values())),
+                            ps.line()])
     for name, v in u.items():
         rows.append(base + ["AI", name, "disabled" if v["disabled"] else ("ok" if v["failures"] < max(v["calls"], 1) else "failed"),
                             "0", "0", "0", "0", str(v["http_requests"]), "0", "0", str(v["failures"]),
@@ -196,6 +201,11 @@ def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], 
         except Exception as exc:  # noqa: BLE001 - a broken cache tab only means more AI questions, never a failed run
             log.warning("Could not read the AI Cache tab (%s); continuing without it", type(exc).__name__)
     ctx = EvalContext(settings, registry, datetime.fromisoformat(today).date(), ai)
+    if ai is not None and settings.ai_parse_enabled:
+        ctx.parser = AIParser(ai.router, ai.cache, settings)       # shares the router (limits, cool-downs) and the AI Cache
+        log.info("AI-first parsing on: every fetched job is read by AI (%s) before eligibility", ", ".join(ai.router.names))
+    elif ai is None:
+        log.warning("AI parsing NOT run: no free AI provider is usable (or AI is off) - the Python rules alone classify jobs this run")
 
     # ---- fetch (every connector isolated)
     known = {k for j in master.values() for k in j.source_keys}
@@ -229,7 +239,7 @@ def run_pipeline(settings: Settings, store: Store, connectors: list[Connector], 
     log.info("Merge: incoming=%d unique=%d new=%d updated=%d closed=%d dropped=%d", st.incoming, st.after_batch_dedup,
              st.new, st.updated, st.closed, st.dropped_out_of_scope)
 
-    out.ai_rows = ai_stat_rows(today, ai, ctx.usage)
+    out.ai_rows = ai_stat_rows(today, ai, ctx.usage, ctx.parser)
     cost = round(sum(r.cost_usd for r in out.results), 4)
     out.summary = {
         "fetched": sum(len(r.jobs) for r in out.results), "unique": st.after_batch_dedup, "new": st.new, "updated": st.updated,

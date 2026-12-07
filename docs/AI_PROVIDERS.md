@@ -19,7 +19,7 @@ the posting and our own parser reads the numbers). With AI switched off the whol
 |---|---|---|---|---|
 | **Groq** | `openai/gpt-oss-20b` | Free plan with per-model limits. **Exact numbers are only on your own Groq console "Limits" page** | `json_object` mode (all models); strict schemas on gpt-oss/qwen3 | yes, if a key is set |
 | **Gemini** | `gemini-3.8-flash` | Per-project limits shown in Google AI Studio, "not guaranteed" | `responseMimeType: application/json` | yes, if a key is set |
-| **Cloudflare Workers AI** | `@cf/meta/llama-3.1-8b-instruct` | 10,000 "neurons"/day free, resets 00:00 UTC; above that requests fail | JSON mode (may answer "JSON Mode couldn't be met" → we move on) | yes, if token + account ID set |
+| **Cloudflare Workers AI** | `@cf/google/gemma-4-26b-a4b-it` (v2.2.2; the v2.2.1 default `llama-3.2-3b-instruct` was deprecated on 2026-11-20 (Cloudflare: HTTP 410 Gone); the one before it on 2026-05-30) | **Free plan only:** 10,000 "neurons"/day, resets 00:00 UTC; above that requests fail (moving to the paid Workers plan WOULD cost money - do not). A job parse uses roughly 40-50 neurons at this model's published rates (my estimate, not measured live), i.e. about 200 jobs a day at most | JSON mode is requested. Cloudflare documents `response_format` on the Gemma 4 page and `json_object` in its JSON Mode docs, but this has NOT been tested through a live account/API call. If refused or invalid, we move on to the next provider | yes, if token + account ID set |
 | **OpenRouter** | `openrouter/free` | `:free` models: 20 requests/min; 50/day (or 1000/day if you ever bought ≥10 credits). Free model list changes often | not guaranteed → we validate | **no** |
 | **Custom** (any OpenAI-compatible service) | you choose | depends | `json_object` | **no** |
 
@@ -93,3 +93,16 @@ The Raw Data column exists only for jobs that are *stored*. Most AI questions co
 starts with an empty disk each morning, so those would be asked again every day. The small **AI Cache** tab (same spreadsheet, no
 new database) stores `hash of the text sent → validated answer`. A changed title or description changes the hash, so it is
 re-asked automatically. Entries expire after 45 days; the tab is capped at 3000 rows. Dry runs read the cache but never write it.
+
+
+## Cloudflare retired-model diagnostics (v2.2.3)
+The guard covers **text-generation LLMs only**. It lists 14 + 2 (`@cf/microsoft/phi-2`, `@cf/defog/sqlcoder-7b-2`) models of the
+2026-05-30 notice and the 16 of the 2026-11-20 notice. `@cf/unum/uform-gen2-qwen-500m` (Image-to-Text) and
+`@cf/facebook/bart-large-cnn` (Summarization) are in the May notice but are not text-generation LLMs, so they are not listed.
+
+| Case | Models | What the program says |
+|---|---|---|
+| Returns HTTP 410 Gone (error 5028) | the 2026-11-20 list | deprecated on 2026-11-20, now HTTP 410; skipped |
+| Retired, no documented behaviour | the 2026-05-30 list (Cloudflare's notice states nothing about errors) | deprecated on 2026-05-30, treated as unavailable; skipped. No HTTP code is claimed |
+| Aliased | `@cf/moonshotai/kimi-k2.5` -> `kimi-k2.6` | aliased by Cloudflare; the TARGET is checked and the model is skipped |
+| Skipped for free-only | Workers Paid-only: `kimi-k2.6`, `kimi-k2.7-code`, `glm-5.2` (HTTP 403, error 5035 on Workers Free, since 2026-07-28) | stated as paid-only; skipped |

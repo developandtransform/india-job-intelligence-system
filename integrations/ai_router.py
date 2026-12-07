@@ -15,6 +15,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from integrations.ai_free import free_eligibility
 from integrations.ai_providers import (AIError, MALFORMED, PERMANENT, QUOTA, RATE_LIMIT, Provider, PROVIDER_CLASSES,
                                        run_check, CheckResult)
 
@@ -72,11 +73,26 @@ class AIRouter:
         return [s.provider.name for s in self.states]
 
     # ---- the one entry point
-    def complete_json(self, prompt: str, validate: Callable[[dict], bool] | None = None) -> tuple[dict, str]:
+    def _ordered(self, spread: bool, exclude: tuple[str, ...]) -> list[ProviderState]:
+        """Priority order, or (spread=True) the provider with the most unused free capacity first, ties by priority.
+        Spreading uses every configured free model instead of exhausting the first one."""
+        sts = [s for s in self.states if s.provider.name not in exclude]
+        if not spread:
+            return sts
+        def remaining(s: ProviderState) -> float:
+            return (s.max_calls - s.calls) / s.max_calls if s.max_calls else 1.0
+        order = {id(s): i for i, s in enumerate(sts)}
+        return sorted(sts, key=lambda s: (-remaining(s), order[id(s)]))
+
+    def can_serve(self, exclude: tuple[str, ...] = ()) -> bool:
+        return any(self._usable(s) for s in self.states if s.provider.name not in exclude)
+
+    def complete_json(self, prompt: str, validate: Callable[[dict], bool] | None = None, *, spread: bool = False,
+                      exclude: tuple[str, ...] = ()) -> tuple[dict, str]:
         """Return (answer, provider_name). Raises AIError only when every provider failed or none is usable."""
         last: AIError | None = None
         tried = 0
-        for st in self.states:
+        for st in self._ordered(spread, exclude):
             if not self._usable(st):
                 continue
             if tried:
@@ -145,6 +161,8 @@ def build_providers(settings: Any, http: Any) -> list[Provider]:
             continue
         cfg = settings.provider_config(name)
         if not (cfg["enabled"] and cfg["api_key"]):
+            continue
+        if not free_eligibility(name, cfg, settings)[0]:         # v2.2.0: never use a service that is not demonstrably free
             continue
         if name == "cloudflare":
             if not cfg.get("account_id"):
